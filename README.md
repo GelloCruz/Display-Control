@@ -2,7 +2,7 @@
 
 Run every screen from one Windows app. Send a PowerPoint, a countdown timer, a message, a black screen or a video to any monitor or projector, and control it all from a single window.
 
-**Download:** go to [Releases](https://github.com/GelloCruz/Display-Control/releases/latest) and get `DisplayControl_Setup.exe`, then double-click it and choose Next and Install.
+**Download:** go to [Releases](../../releases/latest) and get `DisplayControl_Setup.exe`, then double-click it and choose Next and Install.
 
 ## Features
 - PowerPoint remote: next, previous, jump to any slide from thumbnails, with a current and next slide preview
@@ -38,6 +38,9 @@ The **Build Windows installer** action (Actions tab) builds it and attaches `Dis
 
 ## Website
 `docs/index.html` is the landing page. Turn it on in **Settings, Pages**: Source = *Deploy from a branch*, Branch = `main`, Folder = `/docs`.
+
+## Video playback
+Videos play with the Windows built-in player first. If Windows cannot open a file (for example H.265/HEVC or AV1), the app automatically switches to its built-in FFmpeg player (`ffpyplayer`).
 
 ## Optional timer sound
 Put an audio file named `undertaker_entrance.mp3` next to the program, or choose any file in **Settings**. Without one, the timer uses a Windows beep.

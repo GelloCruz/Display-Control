@@ -339,6 +339,10 @@ class MediaPlayer:
             mci(f"seek {self.alias} to start")
             self.started = self.paused = False
 
+    def seek_start(self):
+        if self.opened:
+            mci(f"seek {self.alias} to start")
+
     def mode(self):
         return mci(f"status {self.alias} mode")[1] if self.opened else ""
 
@@ -364,6 +368,213 @@ class MediaPlayer:
             mci(f"stop {self.alias}")
             mci(f"close {self.alias}")
             self.opened = False
+
+
+class FFMediaPlayer:
+    """Fallback player (FFmpeg through the ffpyplayer package). Used when Windows' built-in
+    MCI player cannot open a file, for example HEVC/H.265, AV1 or other unusual codecs.
+    It has the same methods as MediaPlayer."""
+
+    def __init__(self, path, kind, widget=None, box=(0, 0)):
+        self.path, self.kind, self.widget, self.box = str(path), kind, widget, box
+        self.alias = "ffplayer"
+        self.opened = self.started = self.paused = False
+        self.t0 = 0.0
+        self.volume, self.muted = 100, False
+        self.error = ""
+        self.p = None
+        self.label = None
+        self._photo = None
+        self._eof = False
+        self._dur_ms = 0
+        self._pts = 0.0
+        self._job = None
+        self._born = 0.0
+
+    def _ready(self):
+        """ffpyplayer can crash if its clock or metadata are read right after opening,
+        so wait half a second before asking for position or length."""
+        return self.opened and self.p is not None and time.time() - self._born > 0.5
+
+    def open(self):
+        try:
+            from ffpyplayer.player import MediaPlayer as FFP
+        except Exception as e:
+            self.error = f"FFmpeg player is not installed ({e}). Run: python -m pip install ffpyplayer"
+            return False
+        try:
+            opts = {"paused": True, "sync": "audio"}
+            if self.kind == "video":
+                opts["out_fmt"] = "rgb24"
+            else:
+                opts["vn"] = True
+            self.p = FFP(self.path, ff_opts=opts)
+        except Exception as e:
+            self.error = f"FFmpeg could not open this file: {e}"
+            return False
+        # ffpyplayer opens files in the background and does not raise for bad files, so wait
+        # until it reports a duration to be sure the file is really readable.
+        time.sleep(0.5)  # reading metadata sooner than this can crash ffpyplayer
+        meta, deadline = {}, time.time() + 2.5
+        while time.time() < deadline:
+            try:
+                meta = self.p.get_metadata() or {}
+            except Exception:
+                meta = {}
+            if meta.get("duration"):
+                break
+            time.sleep(0.1)
+        if not meta.get("duration"):
+            try:
+                self.p.close_player()
+            except Exception:
+                pass
+            self.p = None
+            self.error = "FFmpeg could not read this file (it may be damaged or in an unsupported format)."
+            return False
+        self._dur_ms = int(float(meta["duration"]) * 1000)
+        if self.kind == "video" and self.widget is not None:
+            self.label = tk.Label(self.widget, bg="black", bd=0, highlightthickness=0, cursor="none")
+            self.label.place(relx=0.5, rely=0.5, anchor="center")
+        self.opened = True
+        self._born = time.time() - 1.0  # already waited above
+        self.apply_audio()
+        self._tick()
+        return True
+
+    # ---- playback loop (runs on the Tk thread) ----
+    def _tick(self):
+        if not self.opened or self.p is None:
+            return
+        delay = 30
+        try:
+            frame, val = self.p.get_frame()
+            if val == "eof":
+                self._eof = True
+            elif frame is not None and not isinstance(val, str):
+                img, t = frame
+                self._pts = float(t)
+                wait = max(0.0, float(val))
+                if self.label is not None:
+                    self.widget.after(int(wait * 1000), self._draw, img)
+                delay = int(wait * 1000) + 1
+            elif self.kind != "video" and self._ready():
+                self._pts = float(self.p.get_pts() or 0)
+        except Exception as e:
+            print("FFmpeg player:", e)
+        # audio files never report end of file, so compare position with length
+        if self.started and not self.paused and not self._eof:
+            dur = self.length()
+            if dur and self.kind != "video" and self._pts * 1000 >= dur - 100:
+                self._eof = True
+        if self.widget is not None:
+            self._job = self.widget.after(max(1, delay), self._tick)
+
+    def _draw(self, img):
+        if not self.opened or self.label is None:
+            return
+        try:
+            w, h = img.get_size()
+            pic = Image.frombytes("RGB", (w, h), bytes(img.to_bytearray()[0]))
+            bw, bh = self.box
+            if bw > 0 and bh > 0:
+                scale = min(bw / w, bh / h)
+                if abs(scale - 1.0) > 0.01:
+                    resample = getattr(Image, "Resampling", Image).BILINEAR
+                    pic = pic.resize((max(1, int(w * scale)), max(1, int(h * scale))), resample)
+            self._photo = ImageTk.PhotoImage(pic)
+            self.label.config(image=self._photo)
+        except Exception as e:
+            print("FFmpeg draw:", e)
+
+    # ---- same interface as MediaPlayer ----
+    def set_volume(self, percent, muted):
+        self.volume, self.muted = int(percent), bool(muted)
+        self.apply_audio()
+
+    def apply_audio(self):
+        if self.opened and self.p is not None:
+            try:
+                self.p.set_volume(0.0 if self.muted else max(0, min(1, self.volume / 100.0)))
+            except Exception:
+                pass
+
+    def play(self):
+        if not self.opened:
+            return
+        self._eof = False
+        self.p.set_pause(False)
+        self.started, self.paused, self.t0 = True, False, time.time()
+
+    def pause(self):
+        if self.opened and self.started and not self.paused:
+            self.p.set_pause(True)
+            self.paused = True
+
+    def resume(self):
+        if self.opened and self.paused:
+            self.p.set_pause(False)
+            self.paused = False
+
+    def seek_start(self):
+        if self.opened:
+            try:
+                self.p.seek(0, relative=False)
+            except Exception as e:
+                print("FFmpeg seek:", e)
+            self._pts, self._eof = 0.0, False
+
+    def restart(self):
+        if self.opened:
+            self.seek_start()
+            self.play()
+
+    def rewind_and_stop(self):
+        if self.opened:
+            self.p.set_pause(True)
+            self.seek_start()
+            self.started = self.paused = False
+
+    def mode(self):
+        if not self.opened:
+            return ""
+        return "stopped" if self._eof else ("paused" if self.paused else "playing")
+
+    def ended(self):
+        return self.opened and self.started and not self.paused and self._eof
+
+    def position(self):
+        if not self._ready():
+            return 0
+        try:
+            return int(float(self.p.get_pts() or 0) * 1000) if self.started else int(self._pts * 1000)
+        except Exception:
+            return 0
+
+    def length(self):
+        if not self._ready():
+            return self._dur_ms
+        if not self._dur_ms:
+            try:
+                d = (self.p.get_metadata() or {}).get("duration")
+                self._dur_ms = int(float(d) * 1000) if d else 0
+            except Exception:
+                self._dur_ms = 0
+        return self._dur_ms
+
+    def close(self):
+        if self.opened:
+            self.opened = False
+            try:
+                if self._job and self.widget is not None:
+                    self.widget.after_cancel(self._job)
+            except Exception:
+                pass
+            try:
+                self.p.close_player()
+            except Exception:
+                pass
+            self.p = None
 
 
 class DisplayWindow:
@@ -410,6 +621,7 @@ class DisplayWindow:
                 self.media_error = str(e)
             return
         video_hwnd = None
+        frame = None
         if kind == "video":
             frame = tk.Frame(self.win, bg="black", cursor="none")
             frame.place(x=0, y=0, relwidth=1, relheight=1)
@@ -419,8 +631,14 @@ class DisplayWindow:
             self.label.config(text=f"♪\n{name}", font=(UI_FONT, -max(30, self.mon.h // 14)), justify="center")
         self.player = MediaPlayer(path, kind, video_hwnd, (self.mon.w, self.mon.h))
         if not self.player.open():
-            self.media_error = self.player.error
-            self.player = None
+            windows_error = self.player.error
+            # Windows' built-in player could not open it: try FFmpeg (plays almost any codec)
+            fallback = FFMediaPlayer(path, kind, frame if frame is not None else self.label, (self.mon.w, self.mon.h))
+            if fallback.open():
+                self.player = fallback
+            else:
+                self.media_error = f"Windows player: {windows_error}\n{fallback.error}"
+                self.player = None
 
     @property
     def title(self):
@@ -755,7 +973,7 @@ class App:
         self.root.geometry(f"{min(1100, sw - 80)}x{min(780, sh - 120)}+40+30")
         self.root.minsize(420, 320)
         self.settings = Settings(SETTINGS_FILE)
-        self.sct = mss.mss()
+        self.sct = (getattr(mss, "MSS", None) or mss.mss)()
         self.mons = [Mon(i + 1, m) for i, m in enumerate(self.sct.monitors[1:])]
         self.names_file = NAMES_FILE
         try:
@@ -1037,15 +1255,15 @@ class App:
             messagebox.showwarning(
                 "Could not play file",
                 f"{os.path.basename(path)}\n\n{w.media_error}\n\n"
-                "Windows could not open this file with its built-in player. "
-                "Try an .mp4 (H.264), .wmv or .mp3 file, or install the codec.")
+                "Neither Windows' built-in player nor the FFmpeg player could open this file. "
+                "Check that the file is not damaged, or convert it to .mp4 (H.264).")
             return
         if w.player:
             w.player.set_volume(self.media_vol_var.get(), self.media_mute_var.get())
             if self.settings.get("media_autoplay"):
                 w.player.play()
             else:
-                mci(f"seek {w.player.alias} to start")
+                w.player.seek_start()
 
     def active_media(self):
         for w in self.windows.values():
@@ -1655,7 +1873,7 @@ class App:
             self.sct.close()
         except Exception:
             pass
-        self.sct = mss.mss()
+        self.sct = (getattr(mss, "MSS", None) or mss.mss)()
         self.mons = [Mon(i + 1, m) for i, m in enumerate(self.sct.monitors[1:])]
         self.layout_key = None
         self.relayout()

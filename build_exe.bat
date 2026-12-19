@@ -4,26 +4,33 @@ cd /d "%~dp0"
 echo ==============================================
 echo   Display Control - build exe and installer
 echo ==============================================
-where python >nul 2>nul
-if errorlevel 1 goto nopython
-python -c "import tkinter" >nul 2>nul
+set "PY="
+for %%v in (3.13 3.12 3.11) do if not defined PY (py -%%v -c "import tkinter" >nul 2>nul && set "PY=py -%%v")
+if not defined PY (
+  where python >nul 2>nul
+  if not errorlevel 1 set "PY=python"
+)
+if not defined PY goto nopython
+echo Using:
+%PY% --version
+%PY% -c "import tkinter" >nul 2>nul
 if errorlevel 1 goto notk
 
 echo.
 echo [1/4] Installing build tools and packages...
-python -m pip install --upgrade pip
-python -m pip install mss pillow pywin32 pyinstaller
+%PY% -m pip install --upgrade pip
+%PY% -m pip install mss pillow pywin32 ffpyplayer pyinstaller
 if errorlevel 1 goto pipfail
 
 echo.
 echo [2/4] Building DisplayControl.exe (a few minutes)...
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
-python -m PyInstaller --noconfirm --clean --onedir --windowed --name DisplayControl --icon icon.ico ^
+%PY% -m PyInstaller --noconfirm --clean --onedir --windowed --name DisplayControl --icon icon.ico ^
   --hidden-import pythoncom --hidden-import pywintypes ^
   --hidden-import win32com --hidden-import win32com.client ^
   --hidden-import win32gui --hidden-import win32con ^
-  --collect-submodules win32com ^
+  --collect-submodules win32com --collect-all ffpyplayer ^
   display_control.py
 if errorlevel 1 goto buildfail
 if exist undertaker_entrance.mp3 copy /y undertaker_entrance.mp3 "dist\DisplayControl\undertaker_entrance.mp3" >nul
