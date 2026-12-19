@@ -2,7 +2,7 @@
 
 Run every screen from one Windows app. Send a PowerPoint, a countdown timer, a message, a black screen or a video to any monitor or projector, and control it all from a single window.
 
-**Download:** go to [Releases](../../releases/latest) and get `DisplayControl_Setup.exe`, then double-click it and choose Next and Install.
+**Download:** go to [Releases](https://github.com/GelloCruz/Display-Control/releases/latest) and get `DisplayControl_Setup.exe`, then double-click it and choose Next and Install.
 
 ## Features
 - PowerPoint remote: next, previous, jump to any slide from thumbnails, with a current and next slide preview
