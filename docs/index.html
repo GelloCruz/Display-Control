@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Display Control – run every screen from one window</title>
+<meta name="claude:search" content="Landing page for Display Control, a free Windows app that controls several monitors and projectors from one window. It shows PowerPoint slides with a remote, black screens, countdown timers, messages and videos on any display. Dark stage with a yellow accent. Similar to a presenter or projector control tool.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Display Control: send PowerPoint, timers, messages and media to any monitor or projector from one Windows app.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E🖥️%3C/text%3E%3C/svg%3E">
+<style>
+:root{
+  box-sizing:border-box;
+  padding-top:env(safe-area-inset-top,0px);
+  padding-bottom:env(safe-area-inset-bottom,0px);
+  --bg:#f3f4f6; --fg:#16181d; --muted:#5a606b; --line:#d5d8de; --panel:#e8eaee;
+  --stage:#16181d; --stage-fg:#f4f5f7; --accent:#ffd400; --accent-ink:#16181d; --link:#0b5cad;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#14161a; --fg:#f1f2f4; --muted:#a2a8b3; --line:#2c3038; --panel:#1d2026;
+    --stage:#0b0c0f; --stage-fg:#f4f5f7; --link:#7db8f5; color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#14161a; --fg:#f1f2f4; --muted:#a2a8b3; --line:#2c3038; --panel:#1d2026;
+  --stage:#0b0c0f; --stage-fg:#f4f5f7; --link:#7db8f5; color-scheme:dark;
+}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*,*::before,*::after{box-sizing:inherit}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.6 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif}
+a{color:var(--link)}
+:focus-visible{outline:3px solid var(--link);outline-offset:3px}
+.wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+header{display:flex;align-items:center;justify-content:space-between;padding:20px 0}
+.brand{font:700 20px "Bahnschrift","Segoe UI",sans-serif;display:flex;align-items:center;gap:10px;color:var(--fg);text-decoration:none}
+.brand i{width:26px;height:18px;border-radius:3px;background:var(--accent);display:block;position:relative}
+.brand i::after{content:"";position:absolute;left:8px;bottom:-5px;width:10px;height:3px;background:var(--accent)}
+nav a{margin-left:22px;color:var(--muted);text-decoration:none;font-size:15px}
+nav a:hover{color:var(--fg)}
+
+/* hero */
+.hero{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:48px;align-items:center;padding:48px 0 72px}
+h1{font:700 clamp(36px,5.2vw,60px)/1.05 "Bahnschrift","Segoe UI",sans-serif;letter-spacing:-.02em;margin:0 0 20px}
+.lead{font-size:19px;color:var(--muted);max-width:34em;margin:0 0 30px}
+.cta{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
+.btn{display:inline-flex;align-items:center;gap:12px;background:var(--accent);color:var(--accent-ink);font:700 18px "Segoe UI",sans-serif;padding:16px 26px;border-radius:10px;text-decoration:none;border:0;cursor:pointer}
+.btn:hover{filter:brightness(.95)}
+.btn:active{transform:translateY(1px)}
+.btn svg{width:22px;height:22px;fill:currentColor}
+.ghost{color:var(--fg);font-weight:600;text-decoration:underline;text-underline-offset:4px}
+.fine{margin:16px 0 0;font-size:14px;color:var(--muted);max-width:32em}
+#note{margin:12px 0 0;font-size:15px;padding:10px 14px;border-left:4px solid var(--accent);background:var(--panel);display:none;max-width:32em}
+
+/* stage mock */
+.stage{background:var(--stage);color:var(--stage-fg);border-radius:18px;padding:22px 22px 18px;position:relative;overflow:hidden}
+.screens{display:grid;grid-template-columns:1.5fr 1fr 1fr;gap:12px;align-items:end}
+.mon{display:flex;flex-direction:column;gap:8px}
+.scr{border:2px solid #3a3e47;border-radius:6px;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}
+.mon span{font-size:12px;color:#aab0bb;line-height:1.3}
+.slide{background:linear-gradient(160deg,#1f6fd1 0%,#4aa3ff 45%,#ffd36b 100%);flex-direction:column;text-align:center;border-color:var(--accent)}
+.slide b{font:700 clamp(12px,1.9vw,22px)/1.1 "Bahnschrift","Segoe UI",sans-serif;color:#fff;text-shadow:0 1px 6px rgba(0,0,0,.35)}
+.slide small{font-size:clamp(8px,1vw,11px);color:#fff;opacity:.9;margin-top:4px}
+.black{background:#000}
+.timer{background:#000;font:clamp(16px,2.6vw,32px) Impact,"Arial Narrow Bold",sans-serif;color:#fff;letter-spacing:.02em}
+.remote{margin:18px auto 0;max-width:420px;background:#22252c;border:1px solid #3a3e47;border-radius:10px;padding:12px 14px}
+.remote .top{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:#cfd3da;margin-bottom:10px}
+.remote .top strong{color:var(--accent)}
+.rb{display:flex;gap:8px}
+.rb em{font-style:normal;font-size:13px;padding:6px 12px;border-radius:6px;background:#32363f;color:#e9ebef}
+.rb em.on{background:#fff;color:#16181d;font-weight:600}
+.thumbs{display:flex;gap:6px;margin-top:10px}
+.thumbs i{flex:1;aspect-ratio:16/9;border-radius:3px;background:#3a3e47}
+.thumbs i:nth-child(3){outline:2px solid var(--accent);background:#5a4a14}
+
+section{padding:64px 0;border-top:1px solid var(--line)}
+h2{font:700 clamp(28px,3.4vw,40px)/1.15 "Bahnschrift","Segoe UI",sans-serif;letter-spacing:-.01em;margin:0 0 12px}
+.sub{color:var(--muted);max-width:36em;margin:0 0 36px}
+.feat{display:grid;grid-template-columns:1fr 1fr;gap:0 56px}
+.feat div{padding:18px 0;border-top:1px solid var(--line)}
+.feat h3{margin:0 0 4px;font-size:19px}
+.feat p{margin:0;color:var(--muted);font-size:16px}
+ol.steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:32px;counter-reset:s}
+ol.steps li{counter-increment:s;position:relative;padding-top:56px}
+ol.steps li::before{content:counter(s);position:absolute;top:0;left:0;width:40px;height:40px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font:700 20px/40px "Bahnschrift","Segoe UI",sans-serif;text-align:center}
+ol.steps h3{margin:0 0 6px;font-size:19px}
+ol.steps p{margin:0;color:var(--muted);font-size:16px}
+details{border-top:1px solid var(--line);padding:16px 0}
+details:last-of-type{border-bottom:1px solid var(--line)}
+summary{cursor:pointer;font-weight:600;font-size:18px}
+details p{margin:10px 0 0;color:var(--muted);max-width:44em}
+.final{text-align:center}
+.final .cta{justify-content:center}
+footer{padding:32px 0 48px;color:var(--muted);font-size:14px;border-top:1px solid var(--line)}
+.table-scroll{overflow-x:auto}
+
+@media (max-width:860px){
+  .hero{grid-template-columns:1fr;gap:36px;padding-top:24px}
+  .feat{grid-template-columns:1fr}
+  ol.steps{grid-template-columns:1fr}
+  nav{display:none}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="brand" href="#top"><i aria-hidden="true"></i>Display Control</a>
+    <nav><a href="#features">Features</a><a href="#install">How to install</a><a href="#faq">FAQ</a></nav>
+  </header>
+
+  <main id="top">
+    <div class="hero">
+      <div>
+        <h1>Every screen, one window.</h1>
+        <p class="lead">Send your PowerPoint, a countdown timer, a message or a video to any monitor or projector. Run it all from a single control window, without touching the slides.</p>
+        <div class="cta">
+          <a id="dl" class="btn" href="#" download>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5 10.5 4.4v7H3zM11.5 4.25 21 3v8.4h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg>
+            Download for Windows
+          </a>
+          <a class="ghost" href="#install">How installing works</a>
+        </div>
+        <p id="note" role="status"></p>
+        <p class="fine">Free. Windows 10 and 11. Slideshows need Microsoft PowerPoint installed on the same PC.</p>
+      </div>
+
+      <div class="stage" role="img" aria-label="Illustration: Display Control sending a slide, a black screen and a timer to three monitors, with a PowerPoint remote window below">
+        <div class="screens">
+          <div class="mon"><div class="scr slide"><b>Welcome</b><small>Sunday program</small></div><span>Display 1<br>PowerPoint</span></div>
+          <div class="mon"><div class="scr black"></div><span>Display 2<br>Black screen</span></div>
+          <div class="mon"><div class="scr timer">05:00</div><span>Display 3<br>Timer</span></div>
+        </div>
+        <div class="remote">
+          <div class="top"><span>PowerPoint Remote</span><strong>Slide 3 of 24</strong></div>
+          <div class="rb"><em>End show</em><em class="on">Next</em><em>Previous</em></div>
+          <div class="thumbs"><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <section id="features">
+    <h2>What it does</h2>
+    <p class="sub">Everything you need to run a screen during a talk, a service or an event.</p>
+    <div class="feat">
+      <div><h3>PowerPoint remote</h3><p>Next, previous or jump to any slide from thumbnails. See the current and next slide before the audience does.</p></div>
+      <div><h3>Pick the display</h3><p>See live previews of every monitor and send content to the one you choose. Rename displays so you know which is which.</p></div>
+      <div><h3>Countdown timer</h3><p>Big timer digits on any screen, with an alarm sound when time is up.</p></div>
+      <div><h3>Black screen and messages</h3><p>Blank a display in one click, or show a short message such as “Back in 10 minutes”.</p></div>
+      <div><h3>Video, audio and images</h3><p>Play media on a display with play, pause, loop, mute and volume controls.</p></div>
+      <div><h3>Copy a display</h3><p>Mirror one screen onto another, for example the main screen onto an overflow room.</p></div>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install in three steps</h2>
+    <p class="sub">No Python and no command line.</p>
+    <ol class="steps">
+      <li><h3>Download</h3><p>Click Download for Windows. Your browser saves <strong>DisplayControl_Setup.exe</strong>.</p></li>
+      <li><h3>Run the installer</h3><p>Open the file, choose Next, then Install. A shortcut is added to your Start Menu and Desktop.</p></li>
+      <li><h3>Start presenting</h3><p>Open Display Control, pick a display, press PowerPoint and choose your file.</p></li>
+    </ol>
+  </section>
+
+  <section id="faq">
+    <h2>Questions</h2>
+    <details><summary>Windows says “Windows protected your PC”. Is that normal?</summary><p>Yes, for new apps that are not code-signed. Select More info, then Run anyway.</p></details>
+    <details><summary>Do I need PowerPoint?</summary><p>Only for the PowerPoint feature. The desktop version of Microsoft PowerPoint must be installed and activated on the PC. Timer, black screen, messages and media work without it.</p></details>
+    <details><summary>Does it work on Mac?</summary><p>No. Display Control is for Windows 10 and 11 only.</p></details>
+    <details><summary>Why can’t I show something on the display my control window is on?</summary><p>Move the control window to a different display first, then choose the display you want to send to.</p></details>
+  </section>
+
+  <section class="final">
+    <h2>Ready to take control of your screens?</h2>
+    <p class="sub" style="margin-left:auto;margin-right:auto">Download the installer and be set up in a couple of minutes.</p>
+    <div class="cta"><a class="btn dl2" href="#" download>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5 10.5 4.4v7H3zM11.5 4.25 21 3v8.4h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg>
+      Download for Windows</a></div>
+  </section>
+
+  <footer>Display Control. Made for presenters who run more than one screen. <a id="gh" href="#" style="display:none">View on GitHub</a></footer>
+</div>
+
+<script>
+// The download link is built from your GitHub repo and always points to the newest release.
+// On GitHub Pages (https://USER.github.io/REPO/) it is detected automatically.
+// Anywhere else, type it here, for example: var GITHUB_REPO = "yourname/Display-Control";
+var GITHUB_REPO = "";
+var DOWNLOAD_URL = "";
+(function () {
+  var repo = GITHUB_REPO;
+  if (!repo) {
+    var m = location.hostname.match(/^([^.]+)\.github\.io$/i);
+    var p = location.pathname.split("/").filter(Boolean)[0];
+    if (m && p) { repo = m[1] + "/" + p; }
+  }
+  if (!DOWNLOAD_URL && repo) {
+    DOWNLOAD_URL = "https://github.com/" + repo + "/releases/latest/download/DisplayControl_Setup.exe";
+    var gh = document.getElementById("gh");
+    if (gh) { gh.href = "https://github.com/" + repo; gh.style.display = "inline"; }
+  }
+})();
+
+(function () {
+  var note = document.getElementById("note");
+  var links = document.querySelectorAll("#dl, .dl2");
+  var ua = navigator.userAgent || "";
+  var isWindows = /Windows/i.test(ua);
+
+  function show(msg) { note.textContent = msg; note.style.display = "block"; }
+
+  if (!isWindows) {
+    show("Display Control runs on Windows 10 and 11. Open this page on a Windows PC to download it.");
+  }
+
+  links.forEach(function (a) {
+    if (DOWNLOAD_URL) { a.setAttribute("href", DOWNLOAD_URL); }
+    a.addEventListener("click", function (e) {
+      if (!DOWNLOAD_URL) {
+        e.preventDefault();
+        show("The download link is not set yet. Set GITHUB_REPO in this page to your GitHub repository, for example yourname/Display-Control.");
+        note.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      show("Download started. Open DisplayControl_Setup.exe when it finishes, then choose Next and Install.");
+    });
+  });
+})();
+</script>
+</body>
+</html>
