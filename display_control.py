@@ -27,6 +27,16 @@ from tkinter import ttk
 from tkinter import messagebox, simpledialog, filedialog
 
 try:
+    from app_version import APP_VERSION
+except Exception:
+    APP_VERSION = "1.0.0"
+
+try:
+    from updater import latest_release, version_tuple, download_installer, launch_installer_after_exit
+except Exception:
+    latest_release = version_tuple = download_installer = launch_installer_after_exit = None
+
+try:
     import ctypes
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -2700,6 +2710,9 @@ class App:
         self.preview = PreviewWorker(self)
         self.build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        self._update_check_running = False
+        self._update_skipped_version = None
+        self.root.after(1800, lambda: self.check_for_updates(silent=True))
         self.root.bind("<space>", lambda e: self.hotkey(self.toggle))
         self.root.bind("<Key-r>", lambda e: self.hotkey(self.reset))
         self.root.bind_all("<MouseWheel>", self.on_wheel)
@@ -2779,6 +2792,7 @@ class App:
         self.btn(bar, "⚙  Settings", self.open_settings, small=True).pack(side="left")
         self.btn(bar, "Identify displays", self.identify, small=True).pack(side="left", padx=6)
         self.btn(bar, "Refresh displays", self.refresh, small=True).pack(side="left")
+        self.btn(bar, "Check for Updates", self.check_for_updates, small=True).pack(side="left", padx=6)
         self.btn(bar, "Close all", self.close_all, small=True, danger=True).pack(side="left", padx=6)
         self.bar_status = tk.Label(bar, text="", bg=BG, fg=ACCENT_TXT, font=(UI_FONT, 10))
         self.bar_status.pack(side="left", padx=10)
@@ -2817,6 +2831,119 @@ class App:
         self.build_media_card(c)
         tk.Label(c, text="Space starts or pauses, R resets. Press Esc inside a display window to close it.",
                  bg=BG, fg=MUTED, font=(UI_FONT, 10), wraplength=600).pack(pady=(0, 14))
+
+    # ---------- application updates ----------
+    def check_for_updates(self, silent=False):
+        if not getattr(sys, "frozen", False):
+            if not silent:
+                messagebox.showinfo("Updates", "Automatic installation is available in the installed Windows version.\n\nYou can download the latest installer from:\nhttps://github.com/GelloCruz/Display-Control/releases/latest", parent=self.root)
+            return
+        if latest_release is None:
+            if not silent:
+                messagebox.showerror("Updates", "The updater module is unavailable. Please reinstall Display Control.", parent=self.root)
+            return
+        if self._update_check_running:
+            return
+        self._update_check_running = True
+        if not silent:
+            self.bar_status.config(text="Checking for updates…")
+
+        def worker():
+            try:
+                release = latest_release()
+                error = None
+            except Exception as exc:
+                release, error = None, exc
+            def finish():
+                self._update_check_running = False
+                self.bar_status.config(text="")
+                if error:
+                    if not silent:
+                        messagebox.showwarning("Update check", f"Could not check GitHub for updates.\n\n{error}\n\nPlease check your internet connection or visit the Releases page.", parent=self.root)
+                    return
+                current = version_tuple(APP_VERSION)
+                available = version_tuple(release["version"])
+                if available <= current:
+                    if not silent:
+                        messagebox.showinfo("Display Control is up to date", f"You are using version {APP_VERSION}.\n\nNo newer version is available.", parent=self.root)
+                    return
+                if self._update_skipped_version == release["version"] and silent:
+                    return
+                self.show_update_dialog(release)
+            try:
+                self.root.after(0, finish)
+            except tk.TclError:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_update_dialog(self, release):
+        version = release["version"]
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Display Control Update")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.configure(bg=CARD)
+        dialog.geometry("430x230")
+        dialog.grab_set()
+        tk.Label(dialog, text="A new version is available!", bg=CARD, fg=FG,
+                 font=(UI_FONT, 16, "bold")).pack(anchor="w", padx=22, pady=(20, 6))
+        tk.Label(dialog, text=f"Current version: {APP_VERSION}\nNew version: {version}\n\nWould you like to download and install it now?",
+                 bg=CARD, fg=FG, justify="left", font=(UI_FONT, 10)).pack(anchor="w", padx=22, pady=5)
+        progress = ttk.Progressbar(dialog, mode="determinate", maximum=100, length=380)
+        status = tk.Label(dialog, text="", bg=CARD, fg=MUTED, font=(UI_FONT, 9))
+        buttons = tk.Frame(dialog, bg=CARD)
+        buttons.pack(side="bottom", fill="x", padx=20, pady=18)
+
+        def skip():
+            self._update_skipped_version = version
+            dialog.destroy()
+
+        def begin_download():
+            for child in buttons.winfo_children():
+                child.configure(state="disabled")
+            progress.pack(fill="x", padx=22, pady=(12, 2))
+            status.pack(anchor="w", padx=22)
+            status.config(text="Downloading update…")
+            def report(done, total):
+                percent = int(done * 100 / total) if total else 0
+                self.root.after(0, lambda: (progress.configure(value=percent), status.config(text=f"Downloading… {percent}%")))
+            def work():
+                try:
+                    installer = download_installer(release["url"], progress=report)
+                    self.root.after(0, lambda: install_ready(installer))
+                except Exception as exc:
+                    self.root.after(0, lambda error=str(exc): download_failed(error))
+            threading.Thread(target=work, daemon=True).start()
+
+        def download_failed(exc):
+            status.config(text="Download failed.")
+            messagebox.showerror("Update failed", f"Could not download the update.\n\n{exc}", parent=dialog)
+            for child in buttons.winfo_children():
+                child.configure(state="normal")
+
+        def install_ready(installer):
+            status.config(text="Download complete. Preparing installation…")
+            if not messagebox.askyesno("Install update", "Display Control will close, install the update, and reopen automatically.\n\nYour saved lyrics and settings will be preserved. Continue?", parent=dialog):
+                for child in buttons.winfo_children():
+                    child.configure(state="normal")
+                status.config(text="Update downloaded. You can install it later by checking for updates again.")
+                return
+            try:
+                launch_installer_after_exit(installer, sys.executable)
+                dialog.destroy()
+                self.quit()
+            except Exception as exc:
+                messagebox.showerror("Update failed", f"Could not start the installer.\n\n{exc}", parent=dialog)
+                for child in buttons.winfo_children():
+                    child.configure(state="normal")
+
+        self.btn(buttons, "Update Now", begin_download, small=True, primary=True).pack(side="right", padx=(6, 0))
+        self.btn(buttons, "Skip for Now", skip, small=True).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", skip)
+        dialog.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_height()) // 2
+        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
 
     def on_page_width(self, width):
         self.page_width = width

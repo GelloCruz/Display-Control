@@ -1,0 +1,2 @@
+# Updated automatically by the GitHub Actions release workflow.
+APP_VERSION = "1.0.0"

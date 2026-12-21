@@ -6,11 +6,16 @@ Run every screen from one Windows app. Send a PowerPoint, a countdown timer, a m
 
 ## Features
 - PowerPoint remote: next, previous, jump to any slide from thumbnails, with a current and next slide preview
+- Saved Lyrics: keep a searchable song library with titles and lyrics, edit songs, and present each blank-line-separated verse/chorus as its own slide
+- Lyrics presentation: 48 entrance effects and 48 exit effects; 50 additional animated background themes available in both Praise and Worship palettes, plus the original effects; custom background image, colors, font and text size; configurable entrance/exit duration and delay; navigate with the remote buttons, arrow keys or Space
 - Live preview of every display; rename displays
 - Countdown timer with alarm sound
 - Black screen and text messages
-- Video, audio and image playback with play, pause, loop, mute and volume
+- Video, audio and image playback with a seek bar, 10 second back and forward, pause and resume from the same spot, loop, mute and volume
+- Dark, light or "Match Windows" theme, any installed font, and adjustable text size (Settings, Appearance)
 - Copy (mirror) one display onto another
+
+Lyrics and lyrics-background preferences are stored locally in `%APPDATA%\DisplayControl` when installed (`saved_lyrics.json` and `lyrics_style.json`), so they remain writable even when the app is installed under Program Files and survive app upgrades. When running from source, the files are stored beside the Python script. Existing files beside an older installed executable are read as a migration fallback.
 
 ## Requirements
 - Windows 10 or 11
@@ -28,6 +33,12 @@ or just double-click `start.bat`.
 ## Build the installer
 On Windows with Python 3.12 or 3.13, double-click `build_exe.bat`. It produces `installer_output\DisplayControl_Setup.exe` and `DisplayControl_Portable.zip`.
 
+## In-app updates
+
+The installed Windows app checks GitHub Releases for a newer version at startup. When one is available, choose **Update Now** to download and install it over the existing installation, or **Skip for Now** to continue using the current version. You can also use **Check for Updates** in the main window. Saved lyrics, lyrics styles and settings are stored in `%APPDATA%\DisplayControl` and are not removed by an update.
+
+Publish releases with version tags (for example `v1.1.0`) so the updater can detect them. The release must include `DisplayControl_Setup.exe`.
+
 ## Publish a new version
 GitHub builds the installer for you:
 ```
@@ -44,3 +55,26 @@ Videos play with the Windows built-in player first. If Windows cannot open a fil
 
 ## Optional timer sound
 Put an audio file named `undertaker_entrance.mp3` next to the program, or choose any file in **Settings**. Without one, the timer uses a Windows beep.
+
+
+### Praise and Worship presentation styles
+
+The Saved Lyrics background settings include two selectable visual styles: **Praise** (energetic purple, red and gold motion palettes) and **Worship** (calmer blue atmospheric palettes). Both support Aurora, moving waves, floating particles, starfield and light-beam effects. The selected style and visual settings are saved in the user data folder and are rendered in both the live projector output and the lyrics preview.
+
+
+### Expanded lyrics effects library
+
+The Lyrics Background & Effects window now includes:
+- **48 entrance animations** and **48 exit animations**, including fades, slides, zooms, flips, spins, cascades, curtains, ripples, glows and more.
+- **50 additional animated background themes**, selectable for either Praise or Worship. The chosen presentation style automatically uses its own energetic or atmospheric colour palette.
+- Separate entrance and exit durations, plus separate delays before entrance and exit. Existing saved settings continue to load; the new exit delay defaults to zero.
+- The original background effects and existing controls remain available.
+
+
+### Per-effect presets and color tools
+
+- Background brightness, contrast, saturation, softness, opacity and motion speed are now stored independently for each selected moving background effect.
+- Entrance and exit effects each retain their own duration and delay settings; changing the selected effect loads its saved values instead of reusing the previous effect's adjustments.
+- Both Background Visual Adjustments and Lyrics Animation & Timing include a **Default Settings** button to reset the current controls.
+- The color palette offers curated swatches inspired by the supplied color-wheel reference, a custom color dialog, and complementary/triadic/analogous color suggestions.
+- Font size includes quick presets from 24 to 120 while keeping the editable size field.
