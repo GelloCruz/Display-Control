@@ -2947,47 +2947,131 @@ class App:
             self._update_skipped_version = version
             dialog.destroy()
 
+    
+        def format_bytes(value):
+            value = float(value)
+            for unit in ("B", "KB", "MB", "GB"):
+                if value < 1024 or unit == "GB":
+                    return f"{value:.1f} {unit}"
+                value /= 1024
+
         def begin_download():
             for child in buttons.winfo_children():
                 child.configure(state="disabled")
+
             progress.pack(fill="x", padx=22, pady=(12, 2))
             status.pack(anchor="w", padx=22)
-            status.config(text="Downloading update…")
+
+            # Show activity immediately while connecting to GitHub.
+            progress.configure(mode="indeterminate", value=0)
+            progress.start(12)
+            status.config(text="Connecting to GitHub...")
+
             def report(done, total):
-                percent = int(done * 100 / total) if total else 0
-                self.root.after(0, lambda: (progress.configure(value=percent), status.config(text=f"Downloading… {percent}%")))
+                def update_progress():
+                    try:
+                        if total > 0:
+                            progress.stop()
+                            percent = min(100, int(done * 100 / total))
+                            progress.configure(
+                                mode="determinate",
+                                maximum=100,
+                                value=percent
+                            )
+                            status.config(
+                                text=f"Downloading update... "
+                                     f"{format_bytes(done)} / "
+                                     f"{format_bytes(total)} ({percent}%)"
+                            )
+                        else:
+                            if progress.cget("mode") != "indeterminate":
+                                progress.stop()
+                                progress.configure(mode="indeterminate")
+                                progress.start(12)
+
+                            status.config(
+                                text=f"Downloading update... "
+                                     f"{format_bytes(done)} received"
+                            )
+                    except tk.TclError:
+                        pass
+
+                try:
+                    self.root.after(0, update_progress)
+                except tk.TclError:
+                    pass
+
             def work():
                 try:
-                    installer = download_installer(release["url"], progress=report)
-                    self.root.after(0, lambda: install_ready(installer))
+                    installer = download_installer(
+                        release["url"],
+                        progress=report
+                    )
+                    self.root.after(
+                        0,
+                        lambda: install_ready(installer)
+                    )
                 except Exception as exc:
-                    self.root.after(0, lambda error=str(exc): download_failed(error))
+                    self.root.after(
+                        0,
+                        lambda error=str(exc): download_failed(error)
+                    )
+
             threading.Thread(target=work, daemon=True).start()
 
+
+        
         def download_failed(exc):
+            progress.stop()
             status.config(text="Download failed.")
-            messagebox.showerror("Update failed", f"Could not download the update.\n\n{exc}", parent=dialog)
+
+            messagebox.showerror(
+                "Update failed",
+                f"Could not download the update.\n\n{exc}",
+                parent=dialog
+            )
+
             for child in buttons.winfo_children():
                 child.configure(state="normal")
 
         def install_ready(installer):
-            # The download bar above reports real bytes received. Inno Setup then
-            # displays its own real installation progress window after this app exits.
-            status.config(text="Download complete. Starting the installer…")
-            progress.configure(value=100)
+            progress.stop()
+            progress.configure(
+                mode="determinate",
+                maximum=100,
+                value=100
+            )
+
+            status.config(
+                text="Download complete! Preparing installation..."
+            )
+
             for child in buttons.winfo_children():
                 child.configure(state="disabled")
+
             dialog.update_idletasks()
+
             def handoff():
                 try:
-                    launch_installer_after_exit(installer, sys.executable, os.getpid())
+                    launch_installer_after_exit(
+                        installer,
+                        sys.executable,
+                        os.getpid()
+                    )
                     dialog.destroy()
                     self.quit()
                 except Exception as exc:
-                    messagebox.showerror("Update failed", f"Could not start the installer.\n\n{exc}", parent=dialog)
+                    messagebox.showerror(
+                        "Update failed",
+                        f"Could not start the installer.\n\n{exc}",
+                        parent=dialog
+                    )
+
                     for child in buttons.winfo_children():
                         child.configure(state="normal")
+
             dialog.after(900, handoff)
+
 
         self.btn(buttons, "Update Now", begin_download, small=True, primary=True).pack(side="right", padx=(6, 0))
         self.btn(buttons, "Skip for Now", skip, small=True).pack(side="right")
