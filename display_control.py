@@ -846,18 +846,64 @@ class MovingBackground:
                     time.sleep(0.1)
                     self._refresh_if_changed()
 
+    def _set_video_output_size(self, player):
+        """Ask FFmpeg to scale frames before they reach Python/Pillow.
+
+        The lyrics preview is small, but a presentation display can be 1080p, 1440p,
+        or 4K. Resizing every full-resolution decoded frame with Pillow was a major
+        avoidable CPU cost on the actual display. FFpyplayer already exposes set_size;
+        use it to decode/convert at the target display size and keep the same cover-crop
+        behavior in _process(). If metadata or scaling is unavailable, keep the old path.
+        """
+        try:
+            w, h = self._req[:2]
+            if w < 2 or h < 2:
+                return
+            if getattr(self, "_decode_request_size", None) == (w, h):
+                return
+            meta = player.get_metadata() or {}
+            source = meta.get("src_vid_size") or meta.get("src_pix_fmt_size")
+            if not source or len(source) < 2:
+                return
+            sw, sh = int(source[0]), int(source[1])
+            if sw < 2 or sh < 2:
+                return
+            scale = max(w / sw, h / sh)
+            # Even dimensions are broadly compatible with common YUV video formats.
+            out_w = max(2, int(math.ceil(sw * scale / 2.0) * 2))
+            out_h = max(2, int(math.ceil(sh * scale / 2.0) * 2))
+            target = (out_w, out_h)
+            if target != getattr(self, "_decode_size", None):
+                player.set_size(out_w, out_h)
+                self._decode_size = target
+            self._decode_request_size = (w, h)
+        except Exception as exc:
+            # Scaling is an optimization, never a reason to stop playback.
+            self._decode_request_size = (self._req[:2])
+            print("FFmpeg output scaling unavailable:", exc)
+
     def _open_video(self, speed):
         from ffpyplayer.player import MediaPlayer as FFP
         opts = {"an": True, "sync": "video", "out_fmt": "rgb24", "loop": 0}   # FFmpeg loops by itself
         if abs(speed - 1.0) > 0.04:
             opts["vf"] = ["setpts=PTS/%.3f" % speed]   # >1 plays faster, <1 slower
         try:
-            return FFP(self.path, ff_opts=opts)
+            player = FFP(self.path, ff_opts=opts)
         except Exception:
             if "vf" in opts:   # this FFmpeg build refused the speed filter: play at normal speed
                 opts.pop("vf")
-                return FFP(self.path, ff_opts=opts)
-            raise
+                player = FFP(self.path, ff_opts=opts)
+            else:
+                raise
+        self._decode_size = None
+        self._decode_request_size = None
+        # FFmpeg's metadata may not be ready immediately; retry briefly without blocking Tk.
+        for _ in range(10):
+            self._set_video_output_size(player)
+            if self._decode_size is not None:
+                break
+            time.sleep(0.05)
+        return player
 
     def _run_video(self):
         speed = round(self._speed, 2)
@@ -868,6 +914,9 @@ class MovingBackground:
             last_new = time.time()
             changed_at = None
             while not self._idle():
+                # A display/window resize changes the requested frame size. Let FFmpeg
+                # scale to the new target instead of repeatedly resizing large frames in Pillow.
+                self._set_video_output_size(player)
                 # the slider moved: reopen with the new speed once it has settled for a moment
                 if abs(self._speed - speed) > 0.04:
                     changed_at = changed_at or time.time()
