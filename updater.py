@@ -55,11 +55,15 @@ def latest_release(timeout=12):
     if not asset or not asset.get("browser_download_url"):
         raise ValueError(f"The GitHub release does not contain {SETUP_ASSET}.")
 
-    # GitHub may expose an asset digest directly. The workflow also publishes a
-    # checksum sidecar so integrity verification works consistently.
     digest = str(asset.get("digest") or "")
-    sha256 = digest.split(":", 1)[1].lower() if digest.lower().startswith("sha256:") else ""
-    checksum_url = checksum_asset.get("browser_download_url") if checksum_asset else None
+    sha256 = (
+        digest.split(":", 1)[1].lower()
+        if digest.lower().startswith("sha256:")
+        else ""
+    )
+    checksum_url = (
+        checksum_asset.get("browser_download_url") if checksum_asset else None
+    )
     version = str(data.get("tag_name", "")).lstrip("vV")
     if not version:
         raise ValueError("GitHub returned a release without a version tag.")
@@ -77,11 +81,15 @@ def latest_release(timeout=12):
 
 
 def _read_checksum(checksum_url, timeout):
-    with urllib.request.urlopen(_request(checksum_url, timeout), timeout=timeout) as response:
+    with urllib.request.urlopen(
+        _request(checksum_url, timeout), timeout=timeout
+    ) as response:
         content = response.read(4096).decode("utf-8", errors="replace")
     match = re.search(r"\b([a-fA-F0-9]{64})\b", content)
     if not match:
-        raise RuntimeError("The release checksum file is missing a valid SHA-256 hash.")
+        raise RuntimeError(
+            "The release checksum file is missing a valid SHA-256 hash."
+        )
     return match.group(1).lower()
 
 
@@ -99,7 +107,9 @@ def download_installer(
     destination = folder / SETUP_ASSET
     digest = hashlib.sha256()
     try:
-        with urllib.request.urlopen(_request(url, timeout=timeout), timeout=timeout) as response:
+        with urllib.request.urlopen(
+            _request(url, timeout=timeout), timeout=timeout
+        ) as response:
             total = int(response.headers.get("Content-Length", 0) or 0)
             received = 0
             with destination.open("wb") as output:
@@ -113,7 +123,10 @@ def download_installer(
                     if progress:
                         progress(received, total)
 
-        if not destination.exists() or destination.stat().st_size < MIN_INSTALLER_SIZE:
+        if (
+            not destination.exists()
+            or destination.stat().st_size < MIN_INSTALLER_SIZE
+        ):
             raise RuntimeError("The downloaded installer appears incomplete.")
 
         actual_hash = digest.hexdigest()
@@ -135,70 +148,168 @@ def download_installer(
 def launch_installer_after_exit(
     installer, app_exe, process_id=None, version="", notes="", release_url=""
 ):
-    """Wait for Display Control to exit, show Inno Setup's real progress UI, and relaunch."""
+    """Start a detached helper that waits for the app, installs, logs, and relaunches."""
     installer = Path(installer).resolve()
     app_exe = Path(app_exe).resolve()
-    script = installer.parent / "install_update.ps1"
-    process_id = int(process_id or os.getpid())
+    if not installer.is_file():
+        raise FileNotFoundError(f"Update installer was not found: {installer}")
+    if not app_exe.is_file():
+        raise FileNotFoundError(
+            f"Display Control executable was not found: {app_exe}"
+        )
 
-    script.write_text(
-        "$ErrorActionPreference = 'Stop'\n"
-        "$installer = $env:DISPLAYCONTROL_INSTALLER\n"
-        "$app = $env:DISPLAYCONTROL_APP\n"
-        "$appPid = [int]$env:DISPLAYCONTROL_PID\n"
-        "$log = Join-Path (Split-Path -Parent $installer) 'DisplayControl_Update.log'\n"
-        "$deadline = (Get-Date).AddSeconds(60)\n"
-        "while (Get-Process -Id $appPid -ErrorAction SilentlyContinue) {\n"
-        "  if ((Get-Date) -ge $deadline) {\n"
-        "    Add-Type -AssemblyName System.Windows.Forms\n"
-        "    [System.Windows.Forms.MessageBox]::Show('Display Control did not close in time. The update was not started. Please close the app and try again.', 'Display Control Update', 'OK', 'Warning') | Out-Null\n"
-        "    exit 2\n"
-        "  }\n"
-        "  Start-Sleep -Milliseconds 300\n"
-        "}\n"
-        "try {\n"
-        "  # /SILENT keeps Inno Setup's native installation progress window visible.\n"
-        "  $setupArgs = @('/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/LOG=\"' + $log + '\"'))\n"
-        "  $setup = Start-Process -FilePath $installer -ArgumentList $setupArgs -PassThru -Wait\n"
-        "  if ($setup.ExitCode -eq 0) {\n"
-        "    $dataDir = Join-Path $env:APPDATA 'DisplayControl'\n"
-        "    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null\n"
-        "    $pending = [ordered]@{\n"
-        "      version = $env:DISPLAYCONTROL_VERSION\n"
-        "      notes = $env:DISPLAYCONTROL_NOTES\n"
-        "      url = $env:DISPLAYCONTROL_RELEASE_URL\n"
-        "      installed_at = (Get-Date).ToString('o')\n"
-        "    }\n"
-        "    $pending | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $dataDir 'pending_update.json') -Encoding UTF8\n"
-        "    if (Test-Path -LiteralPath $app) { Start-Process -FilePath $app }\n"
-        "  } else {\n"
-        "    Add-Type -AssemblyName System.Windows.Forms\n"
-        "    [System.Windows.Forms.MessageBox]::Show(('The update installer returned exit code ' + $setup.ExitCode + '. The update may not have completed. See the installation log: ' + $log), 'Display Control Update', 'OK', 'Warning') | Out-Null\n"
-        "    if (Test-Path -LiteralPath $app) { Start-Process -FilePath $app }\n"
-        "  }\n"
-        "} catch {\n"
-        "  Add-Type -AssemblyName System.Windows.Forms\n"
-        "  [System.Windows.Forms.MessageBox]::Show(('Could not complete the update: ' + $_.Exception.Message + '`n`nLog: ' + $log), 'Display Control Update', 'OK', 'Error') | Out-Null\n"
-        "  if (Test-Path -LiteralPath $app) { Start-Process -FilePath $app }\n"
-        "}\n",
-        encoding="utf-8",
+    process_id = int(process_id or os.getpid())
+    if process_id <= 0:
+        raise ValueError("A valid application process ID is required.")
+
+    script = installer.parent / "install_update.ps1"
+    log_file = installer.parent / "DisplayControl_Update.log"
+
+    powershell_script = r"""
+$ErrorActionPreference = 'Stop'
+$installer = $env:DISPLAYCONTROL_INSTALLER
+$app = $env:DISPLAYCONTROL_APP
+$appPid = [int]$env:DISPLAYCONTROL_PID
+$log = Join-Path (Split-Path -Parent $installer) 'DisplayControl_Update.log'
+
+function Write-UpdateLog([string]$message) {
+    $line = ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $message)
+    Add-Content -LiteralPath $log -Value $line -Encoding UTF8
+}
+
+function Show-UpdateError([string]$message) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show(
+            $message, 'Display Control Update', 'OK', 'Error'
+        ) | Out-Null
+    } catch {
+        Write-UpdateLog ('Could not display error dialog: ' + $_.Exception.Message)
+    }
+}
+
+# Keep this flag at script scope. It remains false if the original app
+# does not close before the timeout, preventing a second instance from opening.
+$appExited = $false
+
+try {
+    Write-UpdateLog 'Update helper started.'
+    Write-UpdateLog ('Installer: ' + $installer)
+    Write-UpdateLog ('Application: ' + $app)
+    Write-UpdateLog ('Waiting for application PID: ' + $appPid)
+
+    if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+        throw ('Installer file does not exist: ' + $installer)
+    }
+    if (-not (Test-Path -LiteralPath $app -PathType Leaf)) {
+        throw ('Application executable does not exist: ' + $app)
+    }
+
+    $deadline = (Get-Date).AddSeconds(90)
+    while (Get-Process -Id $appPid -ErrorAction SilentlyContinue) {
+        if ((Get-Date) -ge $deadline) {
+            throw 'Display Control did not close within 90 seconds. The installation was cancelled. Close the application and try again.'
+        }
+        Start-Sleep -Milliseconds 250
+    }
+
+    $appExited = $true
+    Write-UpdateLog 'Application process has exited. Starting Inno Setup.'
+
+    $setupArgs = @(
+        '/SILENT',
+        '/NORESTART',
+        '/SP-',
+        ('/LOG="' + $log + '"')
     )
+    $setup = Start-Process -FilePath $installer -ArgumentList $setupArgs -PassThru -Wait
+    Write-UpdateLog ('Installer exited with code: ' + $setup.ExitCode)
+
+    if ($setup.ExitCode -ne 0) {
+        throw ('The installer returned exit code ' + $setup.ExitCode + '. See the update log: ' + $log)
+    }
+
+    $dataDir = Join-Path $env:APPDATA 'DisplayControl'
+    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+    $pendingPath = Join-Path $dataDir 'pending_update.json'
+    $pendingTemp = $pendingPath + '.tmp'
+    $pending = [ordered]@{
+        version = $env:DISPLAYCONTROL_VERSION
+        notes = $env:DISPLAYCONTROL_NOTES
+        url = $env:DISPLAYCONTROL_RELEASE_URL
+        installed_at = (Get-Date).ToString('o')
+    }
+    $pending | ConvertTo-Json -Depth 4 |
+        Set-Content -LiteralPath $pendingTemp -Encoding UTF8
+    Move-Item -LiteralPath $pendingTemp -Destination $pendingPath -Force
+    Write-UpdateLog 'Post-update release notes marker saved.'
+
+    Write-UpdateLog 'Launching updated application.'
+    Start-Process -FilePath $app
+    Write-UpdateLog 'Updated application launch requested.'
+}
+catch {
+    $message = $_.Exception.Message
+    Write-UpdateLog ('UPDATE FAILED: ' + $message)
+    Show-UpdateError ($message + "`r`n`r`nUpdate log: " + $log)
+
+    # Relaunch only if the original app has actually exited.
+    if ($appExited -and (Test-Path -LiteralPath $app -PathType Leaf)) {
+        try {
+            Start-Process -FilePath $app
+            Write-UpdateLog 'Original application relaunch requested after failure.'
+        } catch {
+            Write-UpdateLog ('Could not relaunch application: ' + $_.Exception.Message)
+        }
+    }
+}
+"""
+    script.write_text(powershell_script.lstrip(), encoding="utf-8")
 
     env = os.environ.copy()
     env["DISPLAYCONTROL_INSTALLER"] = str(installer)
     env["DISPLAYCONTROL_APP"] = str(app_exe)
     env["DISPLAYCONTROL_PID"] = str(process_id)
     env["DISPLAYCONTROL_VERSION"] = str(version)
-    env["DISPLAYCONTROL_NOTES"] = str(notes or "No release notes were provided.")
+    env["DISPLAYCONTROL_NOTES"] = str(
+        notes or "No release notes were provided."
+    )
     env["DISPLAYCONTROL_RELEASE_URL"] = str(release_url or "")
+
+    powershell = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    )
+    if not Path(powershell).is_file():
+        powershell = "powershell.exe"
+
+    from datetime import datetime
+
+    with log_file.open("a", encoding="utf-8") as log:
+        log.write(
+            f"\n[{datetime.now().isoformat(timespec='seconds')}] "
+            f"Launching update helper for PID {process_id}.\n"
+        )
+
     flags = (
         getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     )
     return subprocess.Popen(
         [
-            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-WindowStyle", "Hidden", "-File", str(script),
+            powershell,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(script),
         ],
         cwd=str(installer.parent),
         env=env,

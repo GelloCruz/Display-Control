@@ -3044,15 +3044,15 @@ class App:
         dialog.transient(self.root)
         dialog.resizable(False, False)
         dialog.configure(bg=CARD)
-        dialog.geometry("500x405")
+        dialog.geometry("520x420")
         dialog.grab_set()
 
         tk.Label(
-            dialog, text="A new version is available",
+            dialog, text="A new version is ready",
             bg=CARD, fg=FG, font=(UI_FONT, 16, "bold")
         ).pack(anchor="w", padx=22, pady=(18, 4))
         tk.Label(
-            dialog, text=f"Current version: {APP_VERSION}    →    New version: {version}",
+            dialog, text=f"Installed: {APP_VERSION}     Available: {version}",
             bg=CARD, fg=MUTED, font=(UI_FONT, 9)
         ).pack(anchor="w", padx=22, pady=(0, 12))
 
@@ -3079,7 +3079,7 @@ class App:
         notes_text.configure(state="disabled")
 
         progress = ttk.Progressbar(dialog, mode="determinate", maximum=100, length=450)
-        status = tk.Label(dialog, text="Choose Update Now to download and install.",
+        status = tk.Label(dialog, text=f"Ready to download Display Control {version}.",
                           bg=CARD, fg=MUTED, font=(UI_FONT, 9))
         status.pack(anchor="w", padx=22, pady=(10, 2))
         buttons = tk.Frame(dialog, bg=CARD)
@@ -3116,7 +3116,7 @@ class App:
             try:
                 progress.stop()
                 progress.configure(mode="determinate", maximum=100, value=100)
-                status.config(text="Download verified. Preparing the installer...")
+                status.config(text="Download verified. Closing Display Control and starting setup...")
                 set_buttons_enabled(False)
                 dialog.update_idletasks()
 
@@ -3192,7 +3192,7 @@ class App:
 
             threading.Thread(target=work, daemon=True).start()
 
-        self.btn(buttons, "Update Now", begin_download, small=True, primary=True).pack(side="right", padx=(6, 0))
+        self.btn(buttons, "Download and Install", begin_download, small=True, primary=True).pack(side="right", padx=(6, 0))
         self.btn(buttons, "Later", skip, small=True).pack(side="right")
         dialog.protocol("WM_DELETE_WINDOW", skip)
         dialog.update_idletasks()
