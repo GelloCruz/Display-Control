@@ -14,3 +14,7 @@ error_log.txt
 
 # optional timer sound (add your own, not committed)
 undertaker_entrance.mp3
+
+# local update announcement state
+last_seen_version.txt
+pending_update.json

@@ -35,17 +35,20 @@ On Windows with Python 3.12 or 3.13, double-click `build_exe.bat`. It produces `
 
 ## In-app updates
 
-The installed Windows app checks GitHub Releases for a newer version at startup. When one is available, choose **Update Now** to download and install it over the existing installation, or **Skip for Now** to continue using the current version. The app shows real download progress, then the Inno Setup installer displays its installation progress window before the app reopens. You can also use **Check for Updates** in the main window. Saved lyrics, lyrics styles and settings are stored in `%APPDATA%\DisplayControl` and are not removed by an update.
+The installed Windows app checks GitHub Releases for a newer version at startup. The update prompt includes the release notes, and **Update Now** downloads the installer with a live byte/percentage indicator. The download is verified against the release SHA-256 checksum before installation. The existing Inno Setup installation progress window remains visible while the update is applied in place; the app then reopens automatically. After a successful update, a **What's New** window displays that release's notes once, on the next launch. You can also use **Check for Updates** in the main window. Saved lyrics, lyrics styles and settings are stored in `%APPDATA%\DisplayControl` and are not removed by an update.
 
-Publish releases with version tags (for example `v1.1.0`) so the updater can detect them. The release must include `DisplayControl_Setup.exe`.
+Publish releases with version tags (for example `v1.1.5`) so the updater can detect them. The release must include `DisplayControl_Setup.exe`.
 
 ## Publish a new version
-GitHub builds the installer for you:
+1. Update `APP_VERSION` in `app_version.py` and write the user-facing changes in `RELEASE_NOTES.md`.
+2. Commit and push the changes to `main`.
+3. Create and push a new version tag (the next release after v1.1.4 is `v1.1.5`):
 ```
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.5
+git push origin main
+git push origin v1.1.5
 ```
-The **Build Windows installer** action (Actions tab) builds it and attaches `DisplayControl_Setup.exe` to a new Release. The website in `docs/` always links to the newest release.
+The **Build Windows installer** workflow builds the installer, packages the release notes, generates a SHA-256 checksum, and attaches the installer, checksum, and portable ZIP to the GitHub Release. The website in `docs/` always links to the newest release.
 
 ## Website
 `docs/index.html` is the landing page. Turn it on in **Settings, Pages**: Source = *Deploy from a branch*, Branch = `main`, Folder = `/docs`.

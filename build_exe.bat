@@ -13,6 +13,8 @@ if not defined PY (
 if not defined PY goto nopython
 echo Using:
 %PY% --version
+for /f %%V in ('%PY% -c "from app_version import APP_VERSION; print(APP_VERSION)"') do set "APP_VERSION=%%V"
+if not defined APP_VERSION set "APP_VERSION=1.1.5"
 %PY% -c "import tkinter" >nul 2>nul
 if errorlevel 1 goto notk
 
@@ -35,6 +37,7 @@ if exist dist rmdir /s /q dist
 if errorlevel 1 goto buildfail
 if exist undertaker_entrance.mp3 copy /y undertaker_entrance.mp3 "dist\DisplayControl\undertaker_entrance.mp3" >nul
 copy /y README.md "dist\DisplayControl\README.md" >nul
+copy /y RELEASE_NOTES.md "dist\DisplayControl\RELEASE_NOTES.md" >nul
 copy /y icon.ico "dist\DisplayControl\icon.ico" >nul
 
 echo.
@@ -61,7 +64,7 @@ echo The portable version was still built: DisplayControl_Portable.zip
 goto done
 
 :haveiscc
-"%ISCC%" installer.iss
+"%ISCC%" "/DAppVersion=%APP_VERSION%" installer.iss
 if errorlevel 1 goto isfail
 echo.
 echo ==============================================

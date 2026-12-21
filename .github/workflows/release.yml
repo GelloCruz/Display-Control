@@ -45,6 +45,7 @@ jobs:
             --collect-submodules win32com --collect-all ffpyplayer \
             display_control.py
           cp README.md dist/DisplayControl/README.md
+          cp RELEASE_NOTES.md dist/DisplayControl/RELEASE_NOTES.md
           cp icon.ico dist/DisplayControl/icon.ico
 
       - name: Make the portable zip
@@ -59,11 +60,18 @@ jobs:
           & $iscc "/DAppVersion=${{ steps.ver.outputs.v }}" installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Generate installer SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash installer_output/DisplayControl_Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  DisplayControl_Setup.exe" | Set-Content installer_output/DisplayControl_Setup.exe.sha256 -Encoding ascii
+
       - uses: actions/upload-artifact@v4
         with:
           name: DisplayControl
           path: |
             installer_output/DisplayControl_Setup.exe
+            installer_output/DisplayControl_Setup.exe.sha256
             DisplayControl_Portable.zip
 
       - name: Publish the release
@@ -72,5 +80,6 @@ jobs:
         with:
           files: |
             installer_output/DisplayControl_Setup.exe
+            installer_output/DisplayControl_Setup.exe.sha256
             DisplayControl_Portable.zip
           generate_release_notes: true

@@ -2761,7 +2761,7 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         self._update_check_running = False
         self._update_skipped_version = None
-        self.root.after(1800, lambda: self.check_for_updates(silent=True))
+        self.root.after(900, self._startup_update_flow)
         self.root.bind("<space>", lambda e: self.hotkey(self.toggle))
         self.root.bind("<Key-r>", lambda e: self.hotkey(self.reset))
         self.root.bind_all("<MouseWheel>", self.on_wheel)
@@ -2925,6 +2925,118 @@ class App:
                 pass
         threading.Thread(target=worker, daemon=True).start()
 
+    def _startup_update_flow(self):
+        """Show post-update notes before starting the next background update check."""
+        if not self.show_pending_update_notes():
+            self.root.after(1800, lambda: self.check_for_updates(silent=True))
+
+    def show_pending_update_notes(self):
+        """Show release notes once after a successful in-app update."""
+        pending_file = DATA_DIR / "pending_update.json"
+        seen_version_file = DATA_DIR / "last_seen_version.txt"
+        payload = {}
+        if pending_file.exists():
+            try:
+                payload = json.loads(pending_file.read_text(encoding="utf-8-sig"))
+            except Exception:
+                # Leave malformed data for diagnosis rather than repeatedly showing
+                # a broken dialog on every launch.
+                try:
+                    pending_file.rename(pending_file.with_suffix(".invalid"))
+                except OSError:
+                    pass
+                payload = {}
+
+        # Compatibility path: the v1.1.4 updater cannot write pending_update.json.
+        # Bundle release notes with the new app and show them once per app version.
+        if not payload:
+            try:
+                last_seen = seen_version_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                last_seen = ""
+            if last_seen == APP_VERSION:
+                return False
+            bundled_notes = APP_DIR / "RELEASE_NOTES.md"
+            if not bundled_notes.exists():
+                return False
+            payload = {
+                "version": APP_VERSION,
+                "notes": bundled_notes.read_text(encoding="utf-8-sig").strip(),
+                "url": f"https://github.com/GelloCruz/Display-Control/releases/tag/v{APP_VERSION}",
+            }
+
+        version = str(payload.get("version", "")).strip()
+        notes = str(payload.get("notes", "") or "No release notes were provided.").strip()
+        if not version:
+            return False
+
+        # Render common Markdown release-note syntax as clean readable text.
+        notes = re.sub(r"(?m)^#{1,6}\s*", "", notes)
+        notes = re.sub(r"(?m)^\s*[-*]\s+", "• ", notes)
+        notes = notes.replace("**", "").replace("`", "")
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("What's New in Display Control")
+        dialog.transient(self.root)
+        dialog.resizable(True, True)
+        dialog.configure(bg=CARD)
+        dialog.geometry("540x480")
+        dialog.minsize(440, 360)
+        dialog.grab_set()
+
+        tk.Label(
+            dialog, text="Update successfully installed",
+            bg=CARD, fg=GOOD, font=(UI_FONT, 10, "bold")
+        ).pack(anchor="w", padx=22, pady=(20, 4))
+        tk.Label(
+            dialog, text=f"What's New in Display Control {version}",
+            bg=CARD, fg=FG, font=(UI_FONT, 17, "bold")
+        ).pack(anchor="w", padx=22, pady=(0, 8))
+        tk.Label(
+            dialog, text="Here are the improvements included in this update.",
+            bg=CARD, fg=MUTED, font=(UI_FONT, 9)
+        ).pack(anchor="w", padx=22, pady=(0, 12))
+
+        notes_frame = tk.Frame(dialog, bg=CARD)
+        notes_frame.pack(fill="both", expand=True, padx=22, pady=(0, 12))
+        notes_text = tk.Text(
+            notes_frame, wrap="word", height=12, bg=INPUT, fg=FG,
+            insertbackground=FG, relief="flat", borderwidth=0,
+            padx=12, pady=10, font=(UI_FONT, 10), spacing1=2, spacing3=5
+        )
+        notes_scroll = ttk.Scrollbar(notes_frame, orient="vertical", command=notes_text.yview)
+        notes_text.configure(yscrollcommand=notes_scroll.set)
+        notes_scroll.pack(side="right", fill="y")
+        notes_text.pack(side="left", fill="both", expand=True)
+        notes_text.insert("1.0", notes[:12000])
+        notes_text.configure(state="disabled")
+
+        buttons = tk.Frame(dialog, bg=CARD)
+        buttons.pack(fill="x", padx=22, pady=(0, 18))
+
+        def close_notes():
+            try:
+                seen_version_file.write_text(version, encoding="utf-8")
+                pending_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            dialog.destroy()
+            self.root.after(1500, lambda: self.check_for_updates(silent=True))
+
+        if payload.get("url"):
+            def open_release():
+                import webbrowser
+                webbrowser.open(str(payload["url"]))
+            self.btn(buttons, "View Release", open_release, small=True).pack(side="left")
+
+        self.btn(buttons, "Got it", close_notes, small=True, primary=True).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", close_notes)
+        dialog.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_height()) // 2
+        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
+        return True
+
     def show_update_dialog(self, release):
         version = release["version"]
         dialog = tk.Toplevel(self.root)
@@ -2932,22 +3044,51 @@ class App:
         dialog.transient(self.root)
         dialog.resizable(False, False)
         dialog.configure(bg=CARD)
-        dialog.geometry("430x230")
+        dialog.geometry("500x405")
         dialog.grab_set()
-        tk.Label(dialog, text="A new version is available!", bg=CARD, fg=FG,
-                 font=(UI_FONT, 16, "bold")).pack(anchor="w", padx=22, pady=(20, 6))
-        tk.Label(dialog, text=f"Current version: {APP_VERSION}\nNew version: {version}\n\nWould you like to download and install it now?",
-                 bg=CARD, fg=FG, justify="left", font=(UI_FONT, 10)).pack(anchor="w", padx=22, pady=5)
-        progress = ttk.Progressbar(dialog, mode="determinate", maximum=100, length=380)
-        status = tk.Label(dialog, text="", bg=CARD, fg=MUTED, font=(UI_FONT, 9))
+
+        tk.Label(
+            dialog, text="A new version is available",
+            bg=CARD, fg=FG, font=(UI_FONT, 16, "bold")
+        ).pack(anchor="w", padx=22, pady=(18, 4))
+        tk.Label(
+            dialog, text=f"Current version: {APP_VERSION}    →    New version: {version}",
+            bg=CARD, fg=MUTED, font=(UI_FONT, 9)
+        ).pack(anchor="w", padx=22, pady=(0, 12))
+
+        tk.Label(
+            dialog, text="WHAT'S NEW",
+            bg=CARD, fg=ACCENT_TXT, font=(UI_FONT, 9, "bold")
+        ).pack(anchor="w", padx=22, pady=(0, 5))
+        notes_frame = tk.Frame(dialog, bg=CARD)
+        notes_frame.pack(fill="both", expand=True, padx=22)
+        notes_text = tk.Text(
+            notes_frame, wrap="word", height=9, bg=INPUT, fg=FG,
+            insertbackground=FG, relief="flat", borderwidth=0,
+            padx=10, pady=8, font=(UI_FONT, 9), spacing1=2, spacing3=4
+        )
+        notes_scroll = ttk.Scrollbar(notes_frame, orient="vertical", command=notes_text.yview)
+        notes_text.configure(yscrollcommand=notes_scroll.set)
+        notes_scroll.pack(side="right", fill="y")
+        notes_text.pack(side="left", fill="both", expand=True)
+        update_notes = str(release.get("notes") or "No release notes were provided.")[:12000]
+        update_notes = re.sub(r"(?m)^#{1,6}\s*", "", update_notes)
+        update_notes = re.sub(r"(?m)^\s*[-*]\s+", "• ", update_notes)
+        update_notes = update_notes.replace("**", "").replace("`", "")
+        notes_text.insert("1.0", update_notes)
+        notes_text.configure(state="disabled")
+
+        progress = ttk.Progressbar(dialog, mode="determinate", maximum=100, length=450)
+        status = tk.Label(dialog, text="Choose Update Now to download and install.",
+                          bg=CARD, fg=MUTED, font=(UI_FONT, 9))
+        status.pack(anchor="w", padx=22, pady=(10, 2))
         buttons = tk.Frame(dialog, bg=CARD)
-        buttons.pack(side="bottom", fill="x", padx=20, pady=18)
+        buttons.pack(side="bottom", fill="x", padx=20, pady=16)
 
         def skip():
             self._update_skipped_version = version
             dialog.destroy()
 
-    
         def format_bytes(value):
             value = float(value)
             for unit in ("B", "KB", "MB", "GB"):
@@ -2955,14 +3096,57 @@ class App:
                     return f"{value:.1f} {unit}"
                 value /= 1024
 
-        def begin_download():
+        def set_buttons_enabled(enabled):
             for child in buttons.winfo_children():
-                child.configure(state="disabled")
+                child.configure(state=("normal" if enabled else "disabled"))
 
-            progress.pack(fill="x", padx=22, pady=(12, 2))
-            status.pack(anchor="w", padx=22)
+        def download_failed(exc):
+            try:
+                progress.stop()
+                status.config(text="Download failed. You can try again.")
+                messagebox.showerror(
+                    "Update failed", f"Could not download and verify the update.\n\n{exc}",
+                    parent=dialog
+                )
+                set_buttons_enabled(True)
+            except tk.TclError:
+                pass
 
-            # Show activity immediately while connecting to GitHub.
+        def install_ready(installer):
+            try:
+                progress.stop()
+                progress.configure(mode="determinate", maximum=100, value=100)
+                status.config(text="Download verified. Preparing the installer...")
+                set_buttons_enabled(False)
+                dialog.update_idletasks()
+
+                def handoff():
+                    try:
+                        launch_installer_after_exit(
+                            installer,
+                            sys.executable,
+                            os.getpid(),
+                            version=release.get("version", ""),
+                            notes=release.get("notes", ""),
+                            release_url=release.get("html_url", ""),
+                        )
+                        dialog.destroy()
+                        self.quit()
+                    except Exception as exc:
+                        messagebox.showerror(
+                            "Update failed",
+                            f"Could not start the installer.\n\n{exc}",
+                            parent=dialog
+                        )
+                        set_buttons_enabled(True)
+
+                dialog.after(500, handoff)
+            except tk.TclError:
+                pass
+
+        def begin_download():
+            set_buttons_enabled(False)
+            progress.pack(fill="x", padx=22, pady=(8, 2))
             progress.configure(mode="indeterminate", value=0)
             progress.start(12)
             status.config(text="Connecting to GitHub...")
@@ -2973,14 +3157,9 @@ class App:
                         if total > 0:
                             progress.stop()
                             percent = min(100, int(done * 100 / total))
-                            progress.configure(
-                                mode="determinate",
-                                maximum=100,
-                                value=percent
-                            )
+                            progress.configure(mode="determinate", maximum=100, value=percent)
                             status.config(
-                                text=f"Downloading update... "
-                                     f"{format_bytes(done)} / "
+                                text=f"Downloading update... {format_bytes(done)} / "
                                      f"{format_bytes(total)} ({percent}%)"
                             )
                         else:
@@ -2988,14 +3167,9 @@ class App:
                                 progress.stop()
                                 progress.configure(mode="indeterminate")
                                 progress.start(12)
-
-                            status.config(
-                                text=f"Downloading update... "
-                                     f"{format_bytes(done)} received"
-                            )
+                            status.config(text=f"Downloading update... {format_bytes(done)} received")
                     except tk.TclError:
                         pass
-
                 try:
                     self.root.after(0, update_progress)
                 except tk.TclError:
@@ -3005,76 +3179,21 @@ class App:
                 try:
                     installer = download_installer(
                         release["url"],
-                        progress=report
+                        progress=report,
+                        sha256=release.get("sha256"),
+                        checksum_url=release.get("checksum_url"),
                     )
-                    self.root.after(
-                        0,
-                        lambda: install_ready(installer)
-                    )
+                    self.root.after(0, lambda: install_ready(installer))
                 except Exception as exc:
-                    self.root.after(
-                        0,
-                        lambda error=str(exc): download_failed(error)
-                    )
+                    try:
+                        self.root.after(0, lambda error=str(exc): download_failed(error))
+                    except tk.TclError:
+                        pass
 
             threading.Thread(target=work, daemon=True).start()
 
-
-        
-        def download_failed(exc):
-            progress.stop()
-            status.config(text="Download failed.")
-
-            messagebox.showerror(
-                "Update failed",
-                f"Could not download the update.\n\n{exc}",
-                parent=dialog
-            )
-
-            for child in buttons.winfo_children():
-                child.configure(state="normal")
-
-        def install_ready(installer):
-            progress.stop()
-            progress.configure(
-                mode="determinate",
-                maximum=100,
-                value=100
-            )
-
-            status.config(
-                text="Download complete! Preparing installation..."
-            )
-
-            for child in buttons.winfo_children():
-                child.configure(state="disabled")
-
-            dialog.update_idletasks()
-
-            def handoff():
-                try:
-                    launch_installer_after_exit(
-                        installer,
-                        sys.executable,
-                        os.getpid()
-                    )
-                    dialog.destroy()
-                    self.quit()
-                except Exception as exc:
-                    messagebox.showerror(
-                        "Update failed",
-                        f"Could not start the installer.\n\n{exc}",
-                        parent=dialog
-                    )
-
-                    for child in buttons.winfo_children():
-                        child.configure(state="normal")
-
-            dialog.after(900, handoff)
-
-
         self.btn(buttons, "Update Now", begin_download, small=True, primary=True).pack(side="right", padx=(6, 0))
-        self.btn(buttons, "Skip for Now", skip, small=True).pack(side="right")
+        self.btn(buttons, "Later", skip, small=True).pack(side="right")
         dialog.protocol("WM_DELETE_WINDOW", skip)
         dialog.update_idletasks()
         x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_width()) // 2
