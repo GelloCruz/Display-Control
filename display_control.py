@@ -2971,20 +2971,23 @@ class App:
                 child.configure(state="normal")
 
         def install_ready(installer):
-            status.config(text="Download complete. Preparing installation…")
-            if not messagebox.askyesno("Install update", "Display Control will close, install the update, and reopen automatically.\n\nYour saved lyrics and settings will be preserved. Continue?", parent=dialog):
-                for child in buttons.winfo_children():
-                    child.configure(state="normal")
-                status.config(text="Update downloaded. You can install it later by checking for updates again.")
-                return
-            try:
-                launch_installer_after_exit(installer, sys.executable)
-                dialog.destroy()
-                self.quit()
-            except Exception as exc:
-                messagebox.showerror("Update failed", f"Could not start the installer.\n\n{exc}", parent=dialog)
-                for child in buttons.winfo_children():
-                    child.configure(state="normal")
+            # The download bar above reports real bytes received. Inno Setup then
+            # displays its own real installation progress window after this app exits.
+            status.config(text="Download complete. Starting the installer…")
+            progress.configure(value=100)
+            for child in buttons.winfo_children():
+                child.configure(state="disabled")
+            dialog.update_idletasks()
+            def handoff():
+                try:
+                    launch_installer_after_exit(installer, sys.executable, os.getpid())
+                    dialog.destroy()
+                    self.quit()
+                except Exception as exc:
+                    messagebox.showerror("Update failed", f"Could not start the installer.\n\n{exc}", parent=dialog)
+                    for child in buttons.winfo_children():
+                        child.configure(state="normal")
+            dialog.after(900, handoff)
 
         self.btn(buttons, "Update Now", begin_download, small=True, primary=True).pack(side="right", padx=(6, 0))
         self.btn(buttons, "Skip for Now", skip, small=True).pack(side="right")

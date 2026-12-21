@@ -35,7 +35,7 @@ On Windows with Python 3.12 or 3.13, double-click `build_exe.bat`. It produces `
 
 ## In-app updates
 
-The installed Windows app checks GitHub Releases for a newer version at startup. When one is available, choose **Update Now** to download and install it over the existing installation, or **Skip for Now** to continue using the current version. You can also use **Check for Updates** in the main window. Saved lyrics, lyrics styles and settings are stored in `%APPDATA%\DisplayControl` and are not removed by an update.
+The installed Windows app checks GitHub Releases for a newer version at startup. When one is available, choose **Update Now** to download and install it over the existing installation, or **Skip for Now** to continue using the current version. The app shows real download progress, then the Inno Setup installer displays its installation progress window before the app reopens. You can also use **Check for Updates** in the main window. Saved lyrics, lyrics styles and settings are stored in `%APPDATA%\DisplayControl` and are not removed by an update.
 
 Publish releases with version tags (for example `v1.1.0`) so the updater can detect them. The release must include `DisplayControl_Setup.exe`.
 

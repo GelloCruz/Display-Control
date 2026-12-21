@@ -69,24 +69,32 @@ def download_installer(url, progress=None, timeout=30):
     return destination
 
 
-def launch_installer_after_exit(installer, app_exe):
-    """Start a detached PowerShell helper that waits for this app to exit."""
+def launch_installer_after_exit(installer, app_exe, process_id=None):
+    """Show the Inno Setup progress window, wait for this app to exit, then relaunch it."""
     installer = Path(installer).resolve()
     app_exe = Path(app_exe).resolve()
     script = installer.parent / "install_update.ps1"
-    # Paths are passed through environment variables to avoid PowerShell quoting issues.
+    process_id = int(process_id or os.getpid())
+    # /SILENT keeps Inno Setup's real installation progress window visible.
+    # /VERYSILENT would hide that window and leave users with no install feedback.
     script.write_text(
         "$ErrorActionPreference = 'Stop'\n"
-        "Start-Sleep -Seconds 2\n"
         "$installer = $env:DISPLAYCONTROL_INSTALLER\n"
         "$app = $env:DISPLAYCONTROL_APP\n"
-        "Start-Process -FilePath $installer -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -Wait\n"
+        "$appPid = [int]$env:DISPLAYCONTROL_PID\n"
+        "while (Get-Process -Id $appPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 250 }\n"
+        "$setup = Start-Process -FilePath $installer -ArgumentList '/SILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -PassThru -Wait\n"
+        "if ($setup.ExitCode -ne 0) {\n"
+        "  Add-Type -AssemblyName System.Windows.Forms\n"
+        "  [System.Windows.Forms.MessageBox]::Show('The update installer did not finish successfully (exit code ' + $setup.ExitCode + '). Display Control will reopen so you can try again.', 'Display Control Update', 'OK', 'Warning') | Out-Null\n"
+        "}\n"
         "if (Test-Path $app) { Start-Process -FilePath $app }\n",
         encoding="utf-8",
     )
     env = os.environ.copy()
     env["DISPLAYCONTROL_INSTALLER"] = str(installer)
     env["DISPLAYCONTROL_APP"] = str(app_exe)
+    env["DISPLAYCONTROL_PID"] = str(process_id)
     flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(script)],
