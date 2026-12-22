@@ -1,7 +1,5 @@
-﻿# What's New in Display Control 1.1.7
+﻿# What's New in Display Control 1.1.10
 
-## Improved in-app updates
-- Improved update installation and application restart.
-- PowerShell update process runs silently in the background.
-- Improved update progress and release notes presentation.
-- Improved update error handling and installation verification.
+## Test mode
+- Try the app without a monitor or projector using 1 to 6 test screens.
+- Test screens appear only in their preview panels in the control window.

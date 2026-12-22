@@ -14,6 +14,7 @@ import queue
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1270,7 +1271,52 @@ class SeekBar(tk.Canvas):
         self.create_oval(x - r, cy - r, x + r, cy + r, fill=ACCENT, outline=CARD, width=2)
 
 
+TEST_SIZES = {"Small (480\u00d7270)": (480, 270), "Medium (640\u00d7360)": (640, 360),
+              "Large (960\u00d7540)": (960, 540)}
+
+
+def grab_hidden_window(hwnd, w, h):
+    """Picture of a window that is off the desktop (test screens), where a screenshot cannot see it."""
+    try:
+        from ctypes import wintypes as wt
+        user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")   # private copies, own argtypes
+        for fn, res, args in (
+                (user32.GetDC, wt.HDC, [wt.HWND]), (user32.ReleaseDC, ctypes.c_int, [wt.HWND, wt.HDC]),
+                (user32.PrintWindow, wt.BOOL, [wt.HWND, wt.HDC, wt.UINT]),
+                (gdi32.CreateCompatibleDC, wt.HDC, [wt.HDC]),
+                (gdi32.CreateCompatibleBitmap, wt.HBITMAP, [wt.HDC, ctypes.c_int, ctypes.c_int]),
+                (gdi32.SelectObject, wt.HGDIOBJ, [wt.HDC, wt.HGDIOBJ]),
+                (gdi32.GetDIBits, ctypes.c_int, [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p,
+                                                 ctypes.c_void_p, wt.UINT]),
+                (gdi32.DeleteObject, wt.BOOL, [wt.HGDIOBJ]), (gdi32.DeleteDC, wt.BOOL, [wt.HDC])):
+            fn.restype, fn.argtypes = res, args
+        screen = user32.GetDC(None)
+        dc = gdi32.CreateCompatibleDC(screen)
+        bmp = gdi32.CreateCompatibleBitmap(screen, w, h)
+        old = gdi32.SelectObject(dc, bmp)
+        try:
+            ok = user32.PrintWindow(hwnd, dc, 2)   # 2 = PW_RENDERFULLCONTENT
+            gdi32.SelectObject(dc, old)
+            # BITMAPINFOHEADER: 32 bit, negative height = top row first
+            head = ctypes.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0), 44)
+            buf = ctypes.create_string_buffer(w * h * 4)
+            if not ok or not gdi32.GetDIBits(dc, bmp, 0, h, buf, head, 0):
+                return None
+            return Image.frombuffer("RGB", (w, h), buf.raw, "raw", "BGRX", 0, 1)
+        finally:
+            gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(dc)
+            user32.ReleaseDC(None, screen)
+    except Exception as e:
+        print("test screen preview:", e)
+        return None
+
+
 class Mon:
+    virtual = False   # True for the pretend screens of Test mode
+    live = True       # a pretend screen has a (hidden) window only while something is shown on it
+    hwnd = None
+
     def __init__(self, idx, m):
         self.idx = idx
         self.left, self.top = m["left"], m["top"]
@@ -1278,7 +1324,7 @@ class Mon:
 
     @property
     def is_main(self):
-        return self.left == 0 and self.top == 0
+        return not self.virtual and self.left == 0 and self.top == 0
 
     def contains(self, x, y):
         return self.left <= x < self.left + self.w and self.top <= y < self.top + self.h
@@ -1788,13 +1834,21 @@ class DisplayWindow:
         self.player = None
         self.media_error = ""
         w = self.win = tk.Toplevel(app.root)
-        w.configure(bg="black", cursor="none")
-        w.overrideredirect(True)
-        geo = f"{mon.w}x{mon.h}{mon.left:+d}{mon.top:+d}"
-        w.geometry(geo)
-        w.attributes("-topmost", True)
-        w.update_idletasks()
-        w.geometry(geo)
+        if mon.virtual:
+            # hidden off the desktop: only the preview in the control window shows it
+            w.configure(bg="black")
+            w.overrideredirect(True)
+            w.geometry(f"{mon.w}x{mon.h}+{mon.left}+{mon.top}")
+            w.update()
+            app.sync_test_mon(self)
+        else:
+            w.configure(bg="black", cursor="none")
+            w.overrideredirect(True)
+            geo = f"{mon.w}x{mon.h}{mon.left:+d}{mon.top:+d}"
+            w.geometry(geo)
+            w.attributes("-topmost", True)
+            w.update_idletasks()
+            w.geometry(geo)
         self.label = tk.Label(w, bg="black", fg="white", bd=0)
         self.lyrics_canvas = None
         self.lyrics_photo = None
@@ -1810,7 +1864,8 @@ class DisplayWindow:
             self.label.place(relx=0.5, rely=0.5, anchor="center")
         self.measure = tkfont.Font(family=DIGITS_FONT, size=-100)
         w.bind("<Escape>", lambda e: app.close_display(mon.idx))
-        w.focus_force()
+        if not mon.virtual:
+            w.focus_force()   # a hidden test screen must not take the keyboard away
         if mode == "media":
             self.setup_media()
         elif mode == "lyrics":
@@ -1983,7 +2038,7 @@ class DisplayWindow:
         size = int(cfg.get("font_size", 42))
         if not media_drawn:     # over a video the darker box is already part of the picture
             cv.create_rectangle(w*.06, h*.22, w*.94, h*.80, fill="#000000", stipple="gray25", outline="")
-        base_size = max(28, int(size*h/720))
+        base_size = max(8 if self.mon.virtual else 28, int(size*h/720))
         font_name = cfg.get("font", "Segoe UI")
 
         now = time.monotonic()
@@ -2262,7 +2317,7 @@ class DisplayWindow:
         if digits:
             self.label.config(text=text, fg=color, font=(DIGITS_FONT, -self.fit_digits(text)), wraplength=0)
         else:
-            size = int(max(40, min(self.mon.h * 0.25, self.mon.w * 0.92 / (0.55 * max(1, len(text))))))
+            size = int(max(10 if self.mon.virtual else 40, min(self.mon.h * 0.25, self.mon.w * 0.92 / (0.55 * max(1, len(text))))))
             self.label.config(text=text, font=(UI_FONT, -size, "bold"), wraplength=int(self.mon.w * 0.92),
                               justify="center")
 
@@ -2661,9 +2716,13 @@ class PreviewWorker(threading.Thread):
             if m is None:
                 last[idx] = time.time()
                 continue
-            shot = sct.grab({"left": m.left, "top": m.top, "width": m.w, "height": m.h})
-            last[idx] = time.time()
-            frame = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            if m.virtual:
+                frame = self.app.test_frame(m)
+                last[idx] = time.time()
+            else:
+                shot = sct.grab({"left": m.left, "top": m.top, "width": m.w, "height": m.h})
+                last[idx] = time.time()
+                frame = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
             frames[idx] = frame
             if idx in sizes:
                 img = frame.resize(sizes[idx], RESAMPLE, reducing_gap=2.0)
@@ -2701,6 +2760,8 @@ class App:
         except Exception:
             self.display_names = {}
         self.windows = {}
+        self.test_count = 0                        # never saved: the app always starts in normal mode
+        self.test_size = "Medium (640\u00d7360)"
         self.ppt_ctl = self.ppt_remote = None
         self._gal_region = None
         self._drawing = False
@@ -2843,6 +2904,8 @@ class App:
         self.btn(bar, "Refresh displays", self.refresh, small=True).pack(side="left")
         self.btn(bar, "Check for Updates", self.check_for_updates, small=True).pack(side="left", padx=6)
         self.btn(bar, "Close all", self.close_all, small=True, danger=True).pack(side="left", padx=6)
+        self.test_btn = self.btn(bar, "Test mode", self.open_test_mode, small=True)
+        self.test_btn.pack(side="left")
         self.bar_status = tk.Label(bar, text="", bg=BG, fg=ACCENT_TXT, font=(UI_FONT, 10))
         self.bar_status.pack(side="left", padx=10)
 
@@ -3258,6 +3321,8 @@ class App:
             hr.pack(fill="x", padx=10, pady=(10, 0))
             tk.Label(hr, text=self.display_name(m), bg=CARD, fg=FG, font=(UI_FONT, 12, "bold")).pack(side="left")
             tk.Label(hr, text=f"{m.w}×{m.h}", bg=CARD, fg=MUTED, font=(UI_FONT, 10)).pack(side="left", padx=8)
+            if m.virtual:
+                tk.Label(hr, text=" TEST ", bg=GOOD, fg="black", font=(UI_FONT, 8, "bold")).pack(side="right")
             if m.is_main:
                 tk.Label(hr, text=" MAIN ", bg=ACCENT, fg=ON_ACCENT, font=(UI_FONT, 8, "bold")).pack(side="right")
             ph = max(60, int(pw * m.h / m.w))
@@ -5194,14 +5259,18 @@ class App:
 
     # ---------- displays ----------
     def monitor_at(self, x, y):
+        for m in self.mons:   # test screens sit on top of the real ones, so they win
+            if m.virtual and m.live and m.contains(x, y):
+                return m
         for m in self.mons:
-            if m.contains(x, y):
+            if not m.virtual and m.contains(x, y):
                 return m
         return None
 
     def controller_monitor(self):
         r = self.root
-        return self.monitor_at(r.winfo_rootx() + r.winfo_width() // 2, r.winfo_rooty() + r.winfo_height() // 2)
+        x, y = r.winfo_rootx() + r.winfo_width() // 2, r.winfo_rooty() + r.winfo_height() // 2
+        return next((m for m in self.mons if not m.virtual and m.contains(x, y)), None)
 
     def show(self, m, mode, arg=None):
         here = self.controller_monitor()
@@ -5244,8 +5313,87 @@ class App:
             pass
         self.sct = (getattr(mss, "MSS", None) or mss.mss)()
         self.mons = [Mon(i + 1, m) for i, m in enumerate(self.sct.monitors[1:])]
+        self.add_test_mons()
         self.layout_key = None
         self.relayout()
+
+    # ---------- test mode (pretend screens, for trying the app without a monitor or projector) ----------
+    def add_test_mons(self):
+        w, h = TEST_SIZES[self.test_size]
+        desktop = self.sct.monitors[0]      # all real screens together
+        real = len(self.mons)
+        for n in range(self.test_count):
+            left = desktop["left"] - (n + 1) * (w + 100)   # beyond the left edge, out of sight
+            m = Mon(real + n + 1, {"left": left, "top": desktop["top"], "width": w, "height": h})
+            m.virtual, m.live = True, False
+            self.mons.append(m)
+
+    def sync_test_mon(self, window):
+        """Remember which hidden window the preview of this test screen has to copy."""
+        m = window.mon
+        m.hwnd, m.live = window.win.winfo_id(), True
+        try:
+            m.hwnd = ctypes.windll.user32.GetAncestor(m.hwnd, 2) or m.hwnd   # the outer window
+        except Exception:
+            pass
+
+    def test_frame(self, m):
+        """What a test screen is showing (called from the preview thread)."""
+        black = Image.new("RGB", (m.w, m.h), "black")
+        if self.ppt_ctl is not None and self.ppt_mon is not None and self.ppt_mon.idx == m.idx:
+            src = self.ppt_cur_src      # the slide show itself is hidden: show the current slide
+            if src is not None:
+                img = ImageOps.contain(src, black.size)
+                black.paste(img, ((m.w - img.width) // 2, (m.h - img.height) // 2))
+            return black
+        return (m.live and grab_hidden_window(m.hwnd, m.w, m.h)) or black
+
+    def set_test_mode(self, count, size):
+        ctl = self.stop_ppt()
+        if ctl is not None:
+            ctl.join(4)
+        for w in self.temp:
+            w.close()
+        self.temp = []
+        self.close_all()
+        self.test_count, self.test_size = count, size
+        self.lyrics_target = None
+        self.cfg(self.test_btn, text=f"Test mode: {count} ON" if count else "Test mode")
+        self.refresh()
+
+    def open_test_mode(self):
+        d = tk.Toplevel(self.root)
+        d.title("Test mode")
+        d.configure(bg=CARD)
+        d.transient(self.root)
+        d.grab_set()
+        tk.Label(d, text="Try the app without a monitor or projector.\nTest screens appear only in their Display panels.",
+                 bg=CARD, fg=FG, font=(UI_FONT, 10), justify="left").pack(anchor="w", padx=14, pady=(14, 8))
+        row = tk.Frame(d, bg=CARD)
+        row.pack(fill="x", padx=14, pady=4)
+        tk.Label(row, text="Number of test screens", bg=CARD, fg=FG).pack(side="left")
+        count = tk.StringVar(value=str(self.test_count or 2))
+        tk.Spinbox(row, from_=1, to=6, width=3, textvariable=count, font=(UI_FONT, 14), bg=INPUT, fg=FG,
+                   buttonbackground=BTN, relief="flat").pack(side="left", padx=10)
+        size = tk.StringVar(value=self.test_size)
+        for name in TEST_SIZES:
+            tk.Radiobutton(d, text=name, value=name, variable=size, bg=CARD, fg=FG, selectcolor=INPUT,
+                           activebackground=CARD, activeforeground=FG).pack(anchor="w", padx=14)
+
+        def apply(on):
+            try:
+                n = max(1, min(6, int(count.get()))) if on else 0
+            except ValueError:
+                messagebox.showinfo("Test mode", "Enter a number from 1 to 6.", parent=d)
+                return
+            d.destroy()
+            self.set_test_mode(n, size.get())
+
+        row = tk.Frame(d, bg=CARD)
+        row.pack(fill="x", padx=12, pady=12)
+        self.btn(row, "Start test", lambda: apply(True), primary=True).pack(side="left", padx=4)
+        self.btn(row, "Turn off", lambda: apply(False)).pack(side="left", padx=4)
+        self.btn(row, "Cancel", d.destroy).pack(side="left", padx=4)
 
     # ---------- live preview ----------
     def grab(self, m):
@@ -5276,6 +5424,14 @@ class App:
             at = self.monitor_at(px, py)
             here = self.controller_monitor()
             self.windows = {i: w for i, w in self.windows.items() if w.exists()}
+            shown = {w.mon.idx: w for w in self.temp if w.exists()}   # "Identify displays" numbers
+            shown = {**self.windows, **shown}
+            for m in self.mons:
+                if m.virtual:
+                    if m.idx in shown:
+                        self.sync_test_mon(shown[m.idx])
+                    else:
+                        m.live = False
             mirrors = [(w.mon.idx, w.mon.w, w.mon.h, w.arg) for w in self.windows.values() if w.mode == "mirror"]
             capture = {src for _, _, _, src in mirrors}
             fast = {src: PreviewWorker.MOTION for src in capture}
