@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import remote_access
 from collections import OrderedDict
 from pathlib import Path
 from tkinter import font as tkfont
@@ -2831,6 +2832,7 @@ class App:
         self.root.bind("<Key-r>", lambda e: self.hotkey(self.reset))
         self.root.bind_all("<MouseWheel>", self.on_wheel)
         self.preview.start()
+        self.remote = remote_access.RemoteAccess(self, DATA_DIR)
         self.tick()
         self.pump_preview()
         self.timer_loop()
@@ -2910,6 +2912,7 @@ class App:
         self.btn(bar, "Close all", self.close_all, small=True, danger=True).pack(side="left", padx=6)
         self.test_btn = self.btn(bar, "Test mode", self.open_test_mode, small=True)
         self.test_btn.pack(side="left")
+        self.btn(bar, "Remote access", self.open_remote_access, small=True).pack(side="left", padx=(6, 0))
         self.bar_status = tk.Label(bar, text="", bg=BG, fg=ACCENT_TXT, font=(UI_FONT, 10))
         self.bar_status.pack(side="left", padx=10)
 
@@ -4106,7 +4109,7 @@ class App:
             if folder != no_folder:
                 record["folder"] = folder
             previous = list(self.lyrics_songs)
-            if song is None:
+            if song is None or song not in self.lyrics_songs:
                 self.lyrics_songs.append(record)
             else:
                 idx = self.lyrics_songs.index(song)
@@ -6052,7 +6055,55 @@ class App:
             return
         self.quit()
 
+    def open_remote_access(self):
+        remote = self.remote
+        d = tk.Toplevel(self.root)
+        d.title("Remote access")
+        d.configure(bg=CARD)
+        d.transient(self.root)
+        d.grab_set()
+
+        def copy(text):
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+
+        def draw():
+            for child in d.winfo_children():
+                child.destroy()
+
+            def label(text, color=FG, bold=False):
+                tk.Label(d, text=text, bg=CARD, fg=color, justify="left", wraplength=430,
+                         font=(UI_FONT, 10, "bold" if bold else "normal")).pack(anchor="w", padx=16, pady=3)
+
+            label("Add and edit lyrics from another computer's web browser, using Tailscale.")
+            on = remote.server is not None
+            label("Remote access is ON" if on else "Remote access is OFF", bold=True)
+            if remote.error:
+                label(remote.error, "#ff7b7b")
+            if on:
+                ip = remote_access.tailscale_ip()
+                if ip:
+                    address = f"http://{ip}:{remote_access.PORT}"
+                    for name, value in (("Address", address), ("Access key", remote.config["key"])):
+                        row = tk.Frame(d, bg=CARD)
+                        row.pack(fill="x", padx=16, pady=3)
+                        tk.Label(row, text=f"{name}:  {value}", bg=CARD, fg=FG,
+                                 font=(UI_FONT, 11)).pack(side="left")
+                        self.btn(row, "Copy", lambda v=value: copy(v), small=True).pack(side="right")
+                    label("Keep the key private. This PC must stay on, awake and running Display Control.", MUTED)
+                else:
+                    label("Tailscale is not connected. Install it, sign in, then click Check again.", "#ff7b7b")
+            row = tk.Frame(d, bg=CARD)
+            row.pack(fill="x", padx=12, pady=12)
+            self.btn(row, "Turn off" if on else "Turn on",
+                     lambda: (remote.set_enabled(not on), draw()), primary=True).pack(side="left", padx=4)
+            self.btn(row, "Check again", draw).pack(side="left", padx=4)
+            self.btn(row, "New key", lambda: (remote.new_key(), draw())).pack(side="left", padx=4)
+            self.btn(row, "Close", d.destroy).pack(side="left", padx=4)
+        draw()
+
     def quit(self):
+        self.remote.stop()
         self.preview.stop()
         self.stop_alarm()
         self.close_all()
