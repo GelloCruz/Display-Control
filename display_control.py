@@ -3044,7 +3044,8 @@ class App:
         dialog.transient(self.root)
         dialog.resizable(False, False)
         dialog.configure(bg=CARD)
-        dialog.geometry("520x500")
+        dialog.geometry("560x440")
+        dialog.minsize(520, 420)
         dialog.grab_set()
 
         tk.Label(
@@ -3081,7 +3082,7 @@ class App:
         notes_frame.pack(side="top", fill="both", expand=True, padx=22)
 
         notes_text = tk.Text(
-            notes_frame, wrap="word", height=7, bg=INPUT, fg=FG,
+            notes_frame, wrap="word", height=5, bg=INPUT, fg=FG,
             insertbackground=FG, relief="flat", borderwidth=0,
             padx=10, pady=8, font=(UI_FONT, 9), spacing1=2, spacing3=4
         )
