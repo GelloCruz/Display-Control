@@ -4,6 +4,7 @@ The web server runs on its own threads. Anything that touches the songs is hande
 thread through a queue, because Tkinter must only be used from there.
 """
 import base64
+import io
 import hmac
 import ipaddress
 import json
@@ -15,6 +16,7 @@ import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 PORT = 8765
 TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
@@ -38,6 +40,146 @@ def allowed_client(ip):
 
 class Conflict(Exception):
     pass
+
+
+MAX_UPLOAD = 500_000_000
+FILE_TYPES = {"image": (".jpg", ".jpeg", ".png", ".bmp", ".gif"),
+              "bg_media": (".mp4", ".m4v", ".mov", ".wmv", ".avi", ".mpg", ".mpeg", ".mkv", ".webm",
+                           ".gif", ".webp")}
+ADJUST = {"brightness": (100, 0, 200), "contrast": (100, 0, 200), "saturation": (100, 0, 200),
+          "softness": (0, 0, 100), "effect_opacity": (100, 0, 100), "motion_speed": (100, 25, 200)}
+TIMING = {"lyrics_in_duration": (650, 80, 10000), "lyrics_out_duration": (350, 80, 10000),
+          "lyrics_in_delay": (0, 0, 10000), "lyrics_out_delay": (0, 0, 10000), "font_size": (42, 18, 120)}
+
+
+def find_song(app, old):
+    for song in app.lyrics_songs:
+        if all(str(song.get(k) or "").strip() == str(old.get(k) or "").strip()
+               for k in ("title", "lyrics", "folder")):
+            return song
+    raise Conflict("This song was changed on the main PC. The list has been reloaded.")
+
+
+def style_info(app, media_dir, data):
+    """What the Background & Effects form starts with. Runs on the Tk thread."""
+    song = find_song(app, data["old"]) if data.get("old") else None
+    options = app.lyrics_options()
+    options.pop("style_file")
+    style = app.style_for(song)
+    values = {k: style.get(k, d) for k, (d, _, _) in {**ADJUST, **TIMING}.items()}
+    for key, default in (("mode", "Praise"), ("effect", ""), ("background", "#10091f"), ("text_color", "#ffffff"),
+                         ("title_color", "#ffd966"), ("font", "Segoe UI"), ("lyrics_in_effect", "Fade In"),
+                         ("lyrics_out_effect", "Fade Out"), ("lyrics_direction", "Left"),
+                         ("auto_transition", False)):
+        values[key] = style.get(key, default)
+    files = sorted(p.name for p in media_dir.glob("*") if p.is_file()) if media_dir.is_dir() else []
+    for key, types in FILE_TYPES.items():
+        path = style.get(key) or ""
+        values[key] = "keep" if path else ""                 # "keep": leave the file that is set now
+        options[key] = {"current": os.path.basename(path),
+                        "uploaded": [n for n in files if n.lower().endswith(types)]}
+    return {"values": values, "options": options, "has_bg": bool(song and song.get("bg"))}
+
+
+def apply_style(app, media_dir, data):
+    """The same three choices as on the PC: this song, the default, or back to the default."""
+    if app._default_bg is not None:
+        raise ValueError("Close the Background & Effects window on the main PC first.")
+    song = find_song(app, data["old"]) if data.get("old") else None
+    target = data.get("target")
+    if target not in ("song", "default", "clear") or (target != "default" and song is None):
+        raise ValueError("Unknown request.")
+    options = app.lyrics_options()
+    old_style, old_bg = json.loads(json.dumps(app.lyrics_style)), song.get("bg") if song else None
+    style = json.loads(json.dumps(old_style))
+    now = app.style_for(song)
+    if target != "clear":
+        given = data.get("values") or {}
+        new = {}
+        for key, (default, low, high) in {**ADJUST, **TIMING}.items():
+            new[key] = max(low, min(high, int(given.get(key, default))))
+        for key in ("background", "text_color", "title_color"):
+            new[key] = str(given.get(key, "")).strip()
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", new[key]):
+                raise ValueError("Colors must use the #RRGGBB format.")
+        new["mode"] = "Worship" if given.get("mode") == "Worship" else "Praise"
+        for key, allowed in (("effect", options["effects"][new["mode"]]),
+                             ("lyrics_in_effect", options["in_effects"]),
+                             ("lyrics_out_effect", options["out_effects"]),
+                             ("lyrics_direction", ["None", "Left", "Right", "Top", "Bottom"])):
+            if given.get(key) not in allowed:
+                raise ValueError("Choose a value from the list for " + key.replace("_", " ") + ".")
+            new[key] = given[key]
+        new["font"] = str(given.get("font") or "Segoe UI")[:100]
+        new["auto_transition"] = bool(given.get("auto_transition"))
+        for key in FILE_TYPES:       # only the current file or an uploaded one, never any other path
+            name = given.get(key, "")
+            if name == "keep":
+                new[key] = now.get(key, "")
+            elif name:
+                path = media_dir / os.path.basename(str(name))
+                if not path.is_file() or path.suffix.lower() not in FILE_TYPES[key]:
+                    raise ValueError("That file is no longer on the main PC.")
+                new[key] = str(path)
+            else:
+                new[key] = ""
+        style.update(new)
+        style.setdefault("background_effect_profiles", {})[new["effect"]] = {k: new[k] for k in ADJUST}
+        for way, group in (("in", "entrance_effect_profiles"), ("out", "exit_effect_profiles")):
+            profile = {k: new[k] for k in (f"lyrics_{way}_duration", f"lyrics_{way}_delay")}
+            if way == "in":
+                profile["direction"] = new["lyrics_direction"]
+            style.setdefault(group, {})[new[f"lyrics_{way}_effect"]] = profile
+
+    if target != "default":          # the shared default background stays as it was
+        chosen = {k: style[k] for k in options["bg_keys"] if k in style}
+        for key in options["bg_keys"]:
+            if key in old_style:
+                style[key] = old_style[key]
+            else:
+                style.pop(key, None)
+    if song is not None:
+        if target == "song":
+            song["bg"] = chosen
+        else:
+            song.pop("bg", None)
+    app.lyrics_style.clear()
+    app.lyrics_style.update(style)
+    try:
+        if song is not None and not app.save_lyrics():
+            raise OSError("songs not saved")
+        path = options["style_file"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(style, indent=2), encoding="utf-8")
+        temp.replace(path)
+    except OSError:
+        app.lyrics_style.clear()
+        app.lyrics_style.update(old_style)
+        if song is not None:
+            song.pop("bg", None)
+            if old_bg is not None:
+                song["bg"] = old_bg
+        raise ValueError("The main PC could not save the settings.")
+    app.refresh_lyrics_display()
+    if app.lyrics_manager is not None and app.lyrics_manager.winfo_exists():
+        app.draw_lyrics_manager_preview()
+
+
+def screen_picture(app, mon):
+    """JPEG of a screen that is showing lyrics. Runs on a web server thread."""
+    from PIL import Image
+    if mon.virtual:
+        frame = app.test_frame(mon)
+    else:
+        import mss
+        with (getattr(mss, "MSS", None) or mss.mss)() as sct:
+            shot = sct.grab({"left": mon.left, "top": mon.top, "width": mon.w, "height": mon.h})
+            frame = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    frame.thumbnail((640, 640))
+    out = io.BytesIO()
+    frame.save(out, "JPEG", quality=70)
+    return out.getvalue()
 
 
 def apply_change(app, data):
@@ -183,6 +325,7 @@ class RemoteAccess:
     def __init__(self, app, data_dir):
         self.app = app
         self.file = data_dir / "remote.json"
+        self.media_dir = data_dir / "remote_media"
         self.server = None
         self.error = ""
         self.jobs = queue.Queue()
@@ -263,8 +406,51 @@ class RemoteAccess:
                 except Exception as e:
                     self.reply(400, {"error": str(e)})
 
+            def upload(self, url, size):
+                if not self.authorised():
+                    return
+                query = parse_qs(url.query)
+                kind = query.get("kind", [""])[0]
+                name = re.sub(r"[^\w .()-]", "_", os.path.basename(query.get("name", [""])[0]))[-80:].lstrip(". ")
+                stem, ext = os.path.splitext(name)
+                if kind not in FILE_TYPES or ext.lower() not in FILE_TYPES[kind] or not stem:
+                    raise ValueError("That type of file cannot be used here.")
+                if not 0 < size <= MAX_UPLOAD:
+                    raise ValueError("The file must be smaller than 500 MB.")
+                remote.media_dir.mkdir(parents=True, exist_ok=True)
+                target, n = remote.media_dir / name, 1
+                while target.exists():               # never overwrite a file a song may be using
+                    n += 1
+                    target = remote.media_dir / f"{stem} ({n}){ext}"
+                part = remote.media_dir / (secrets.token_hex(6) + ".part")
+                try:
+                    with open(part, "wb") as out:
+                        while size:
+                            block = self.rfile.read(min(size, 262144))
+                            if not block:
+                                raise ValueError("The upload was interrupted.")
+                            out.write(block)
+                            size -= len(block)
+                    part.replace(target)
+                finally:
+                    part.unlink(missing_ok=True)
+                self.reply(200, {"name": target.name})
+
             def do_GET(self):
                 def work():
+                    url = urlsplit(self.path)
+                    if url.path == "/api/frame":
+                        if not self.authorised():
+                            return
+                        wanted = parse_qs(url.query).get("display", [""])[0]
+
+                        def lyrics_screen():       # only screens that are showing lyrics
+                            return next((w.mon for i, w in remote.app.windows.items()
+                                         if str(i) == wanted and w.mode == "lyrics"), None)
+                        mon = remote.on_tk_thread(lyrics_screen)
+                        if mon is None:
+                            return self.reply(404, {"error": "Nothing on that screen."})
+                        return self.reply(200, screen_picture(remote.app, mon), "image/jpeg")
                     if self.path == "/":
                         self.reply(200, PAGE, "text/html; charset=utf-8")
                     elif self.path == "/icon.png":
@@ -278,13 +464,22 @@ class RemoteAccess:
             def do_POST(self):
                 def work():
                     size = int(self.headers.get("Content-Length") or 0)
+                    url = urlsplit(self.path)
+                    if url.path == "/api/upload":
+                        return self.upload(url, size)
                     if self.path != "/api/change" or not 0 < size <= 1_000_000:
                         return self.reply(404, {"error": "Not found."})
                     if not self.authorised():
                         return
                     data = json.loads(self.rfile.read(size))
+                    if data.get("op") == "style_info":
+                        return self.reply(200, remote.on_tk_thread(
+                            lambda: style_info(remote.app, remote.media_dir, data)))
 
                     def change():
+                        if data.get("op") == "style":
+                            apply_style(remote.app, remote.media_dir, data)
+                            return library(remote.app)
                         screen = data.get("op") in ("present", "step", "close")
                         (control_screen if screen else apply_change)(remote.app, data)
                         return library(remote.app)
@@ -442,10 +637,18 @@ header select{width:auto;max-width:190px;padding:6px}
 .label{font-weight:700;margin:0 0 6px}
 .muted{color:#9aa1ad}
 #message{color:#ffd400;margin:0 12px;min-height:18px;font-size:14px}
-#preview{aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;text-align:center;white-space:pre-wrap;overflow:hidden;padding:6%;
+#preview{position:relative;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;text-align:center;white-space:pre-wrap;overflow:hidden;padding:6%;
  font-weight:700;font-size:clamp(17px,4.5vw,32px);text-shadow:2px 2px 0 #000;
  background:radial-gradient(120% 55% at 25% 75%,#d64b3c 55%,transparent 56%),radial-gradient(120% 60% at 85% 60%,#7c2b27 55%,transparent 56%),linear-gradient(#10091f 5%,#3b1412 20% 80%,#10091f)}
 #status{font-size:13px;margin:6px 0}
+#picture{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.wide{grid-column:1/-1}
+#fields{flex:1;overflow:auto;padding:10px}
+#fields label{display:block;margin:10px 0 3px}
+#fields input[type=range]{padding:0;accent-color:#ffd400}
+#fields input[type=color]{height:44px;padding:4px}
+#fields input[type=checkbox]{width:auto;margin-right:8px}
+#fields h3{margin:18px 0 0;border-bottom:1px solid #343942;font-size:15px}
 .controls{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 #list{margin-top:8px;background:#0d0e11;padding-bottom:8px}
 .folder{display:flex;align-items:center;background:#2b313c;margin-top:4px}
@@ -459,7 +662,7 @@ header select{width:auto;max-width:190px;padding:6px}
 .slide.on{background:#252a33;border-color:#ffd400}
 #actions{position:sticky;bottom:0;display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;background:#1e2127;padding:8px 8px calc(8px + env(safe-area-inset-bottom))}
 .overlay{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}
-#dialog{background:#14161a;width:100%;max-width:800px;height:94%;display:flex;flex-direction:column;border:1px solid #343942}
+.overlay>div{background:#14161a;width:100%;max-width:800px;height:94%;display:flex;flex-direction:column;border:1px solid #343942}
 .bar{display:flex;justify-content:space-between;align-items:center;background:#f3f3f3;color:#111;padding:0 0 0 12px}
 .bar button{background:none;color:#111;font-size:20px;width:48px}
 .body{flex:1;display:flex;flex-direction:column;padding:10px;min-height:0;gap:6px}
@@ -470,7 +673,8 @@ header select{width:auto;max-width:190px;padding:6px}
 #login{max-width:420px;margin:40px auto}
 #login input[type=checkbox]{width:auto;margin-right:8px}
 @media (min-width:800px){
- main{display:grid;grid-template-columns:340px 1fr;align-items:start}
+ main{display:grid;grid-template-columns:340px minmax(0,1fr);align-items:start}
+ #preview{width:min(100%,max(320px,calc((100vh - 340px) * 16 / 9)));margin:0 auto}
  #right{grid-column:2;grid-row:1;position:sticky;top:0}
  #left{grid-column:1;grid-row:1}
  #list{max-height:60vh;overflow:auto}
@@ -486,27 +690,33 @@ header select{width:auto;max-width:190px;padding:6px}
 <header class="card"><h1>SAVED LYRICS</h1><label>Presenting to <select id="display"></select></label></header>
 <main>
 <section id="right" class="card"><div class="label muted">PRESENTATION PREVIEW</div>
-<div id="preview"></div><div id="status" class="muted"></div>
+<div id="preview"><span id="words"></span><img id="picture" alt="" hidden></div><div id="status" class="muted"></div>
 <div class="controls"><button id="prev">◀ Previous</button><button class="main" id="next">Next ▶</button>
-<button class="main" id="present">Present song</button><button id="close" class="red">Close screen</button></div></section>
+<button class="main" id="present">Present song</button><button id="close" class="red">Close screen</button>
+<button id="effects" class="wide">Background &amp; Effects</button></div></section>
 <section id="left" class="card"><div class="label">Find a song</div><input id="search">
 <button id="folder" style="width:100%;margin-top:8px">＋ New Folder</button><div id="list"></div></section>
 </main>
 <div id="actions"><button id="add">＋ New</button><button id="edit">Edit</button><button id="remove">Delete</button></div>
 <p style="text-align:center"><button id="logout">Disconnect</button></p>
 </div>
-<div id="editor" class="overlay" hidden><div id="dialog">
+<div id="editor" class="overlay" hidden><div>
 <div class="bar"><b id="heading"></b><button id="x" aria-label="Close">✕</button></div>
 <div class="body"><b>Folder</b><select id="where"></select><b>Song title</b><input id="title">
 <b>Lyrics</b><div class="tools"><button id="upper">Uppercase Converter</button><button id="lower">Lowercase Converter</button>
 <button class="main" id="auto">Auto Space Verse</button><button id="spaces">All Spaces</button></div>
 <div id="note"></div><textarea id="lyrics" placeholder="Leave an empty line between slides"></textarea></div>
 <div class="foot"><button class="main" id="save">Save Song</button><button id="cancel">Cancel</button></div></div></div>
+<div id="look" class="overlay" hidden><div>
+<div class="bar"><b id="looktitle"></b><button id="lookx" aria-label="Close">✕</button></div>
+<div id="fields"></div><div id="looknote" style="color:#ffd400;padding:0 10px"></div>
+<div class="foot" style="flex-wrap:wrap"><button id="usedefault">Use default</button><button id="setdefault">Set as default</button>
+<button class="main" id="applysong">Apply to this song</button><button id="lookcancel">Cancel</button></div></div></div>
 <script>
 const $ = id => document.getElementById(id);
 let key = localStorage.getItem("key") || sessionStorage.getItem("key") || "";
 let data = {songs: [], folders: [], displays: [], live: {}}, shown = "", connected = false;
-let selected = null, expanded = false, page = 0, editing = null, busy = false;
+let selected = null, expanded = false, page = 0, editing = null, busy = 0, seen = "", queue = Promise.resolve();
 const open = new Set();
 let current = "";
 const say = t => { $("message").textContent = t; };
@@ -526,7 +736,7 @@ function accept(j) {
   const text = JSON.stringify(j);
   if (text !== shown) { shown = text; data = j; draw(); }
 }
-function showLogin() { connected = false; $("app").hidden = true; $("editor").hidden = true; $("login").hidden = false; }
+function showLogin() { connected = false; $("app").hidden = true; $("editor").hidden = true; $("look").hidden = true; $("login").hidden = false; }
 async function load() {
   try {
     accept(await call("/api/library"));
@@ -539,15 +749,19 @@ async function load() {
     if (e.status === 401) showLogin();
   }
 }
-async function change(body, done) {
-  if (busy) return false;
-  busy = true;
+function change(body, done) {                  // one at a time and in order, so no tap is lost
+  busy++;
+  const result = queue.then(() => send(body, done)).finally(() => { busy--; });
+  queue = result;
+  return result;
+}
+async function send(body, done) {
   try { accept(await call("/api/change", body)); say(done || ""); return true; }
   catch (e) {
     say(e.status ? e.message : "Cannot reach the main PC. Your change may not be saved.");
     if (e.status === 409) await load();
     return false;
-  } finally { busy = false; }
+  }
 }
 function el(tag, cls, text, click) {
   const n = document.createElement(tag); n.className = cls; n.textContent = text;
@@ -610,15 +824,20 @@ function drawList() {
 function drawPreview() {
   const now = live(), s = song(), list = s ? pages(s) : [];
   // while the selected song is on screen, follow the screen
-  if (now && s && now.title === s.title && now.text === (list[now.page] || "") && page !== now.page) {
-    page = now.page; drawList();
+  const state = now ? [$("display").value, now.title, now.page].join("|") : "";
+  if (state !== seen) {
+    seen = state;
+    if (now && s && now.title === s.title && now.text === (list[now.page] || "") && page !== now.page) {
+      page = now.page; drawList();
+    }
   }
   page = Math.max(0, Math.min(page, list.length - 1));
   const onScreen = now && (!s || now.title === s.title);
-  $("preview").textContent = onScreen ? now.text : s ? list[page] || "" : "Select a song or add a new song";
+  $("words").textContent = onScreen ? now.text : s ? list[page] || "" : "Select a song or add a new song";
   $("status").textContent = now ? "LIVE: " + now.title + " (" + (now.page + 1) + " of " + now.total + ")"
                                 : !$("display").value ? "No second screen is available on the main PC."
                                 : "Not on screen (the preview shows the words only)";
+  if (!now) $("picture").hidden = true;
   $("present").disabled = !s || !$("display").value;
   $("close").disabled = !now;
   $("edit").disabled = $("remove").disabled = !s;
@@ -700,6 +919,134 @@ $("search").oninput = drawList;
 $("connect").onclick = () => { key = $("key").value.trim().toLowerCase(); say(""); load(); };
 $("key").onkeydown = e => { if (e.key === "Enter") $("connect").click(); };
 $("logout").onclick = () => { sessionStorage.removeItem("key"); localStorage.removeItem("key"); location.reload(); };
+// while lyrics are live, show the real screen
+let fetching = false;
+async function picture() {
+  if (!connected || !live() || document.hidden || fetching) return;
+  fetching = true;
+  try {
+    const r = await fetch("/api/frame?display=" + $("display").value, {headers: {"X-Key": key}});
+    if (r.ok && live()) {
+      const old = $("picture").src;
+      $("picture").src = URL.createObjectURL(await r.blob()); $("picture").hidden = false;
+      if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+    }
+  } catch (e) {} finally { fetching = false; }
+}
+setInterval(picture, 1000);
+
+// ---- Background & Effects ----
+let look = null, lookSong = null;
+function add(label, input) { $("fields").append(el("label", "", label), input); return input; }
+function choice(name, label, values, names) {
+  const s = el("select", "", "");
+  values.forEach((v, i) => { const o = el("option", "", names ? names[i] : v); o.value = v; s.append(o); });
+  s.value = look.values[name]; s.id = "f_" + name;
+  return add(label, s);
+}
+function box(name, label, type, low, high) {
+  const i = el("input", "", ""); i.type = type; i.id = "f_" + name;
+  if (low !== undefined) { i.min = low; i.max = high; }
+  i.value = look.values[name];
+  return add(label, i);
+}
+function slider(name, label, low, high) {
+  const i = box(name, label, "range", low, high), tag = i.previousSibling;
+  i.oninput = () => { tag.textContent = label + ": " + i.value; }; i.oninput();
+}
+function fillEffects() {
+  const s = $("f_effect"), mode = $("f_mode").value, q = $("effectsearch").value.trim().toLowerCase();
+  const wanted = s.value || look.values.effect;
+  s.textContent = "";
+  for (const name of look.options.effects[mode]) if (name.toLowerCase().includes(q)) {
+    const o = el("option", "", name); o.value = name; s.append(o);
+  }
+  s.value = wanted;
+  if (s.selectedIndex < 0) s.value = look.options.effects[mode].includes(wanted) ? wanted : look.options.mode_defaults[mode];
+  if (s.selectedIndex < 0) s.selectedIndex = 0;
+}
+function fileChoice(key, label, accept) {
+  const o = look.options[key], s = el("select", "", ""); s.id = "f_" + key;
+  const item = (v, t) => { const n = el("option", "", t); n.value = v; s.append(n); };
+  item("", "(None)");
+  if (o.current) item("keep", "Current: " + o.current);
+  o.uploaded.forEach(n => item(n, n));
+  s.value = look.values[key]; add(label, s);
+  const pick = el("input", "", ""); pick.type = "file"; pick.accept = accept;
+  pick.onchange = async () => {
+    const file = pick.files[0]; if (!file) return;
+    $("looknote").textContent = "Uploading " + file.name + "…"; $("applysong").disabled = $("setdefault").disabled = true;
+    try {
+      const r = await fetch("/api/upload?kind=" + key + "&name=" + encodeURIComponent(file.name),
+                            {method: "POST", headers: {"X-Key": key_()}, body: file});
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error);
+      item(j.name, j.name); s.value = j.name; $("looknote").textContent = "Uploaded. Now tap Apply or Set as default.";
+    } catch (e) { $("looknote").textContent = "Upload failed: " + e.message; }
+    $("applysong").disabled = $("setdefault").disabled = false;
+  };
+  $("fields").append(pick);
+}
+const key_ = () => key;
+const ADJUST = [["brightness", "Brightness", 100, 0, 200], ["contrast", "Contrast", 100, 0, 200],
+  ["saturation", "Saturation", 100, 0, 200], ["softness", "Softness / Blur", 0, 0, 100],
+  ["effect_opacity", "Background opacity", 100, 0, 100], ["motion_speed", "Motion speed", 100, 25, 200]];
+function buildForm() {
+  $("fields").textContent = "";
+  const v = look.values;
+  choice("mode", "Presentation style", ["Praise", "Worship"], ["Praise – energetic", "Worship – atmospheric"]).onchange = fillEffects;
+  box("background", "Background color", "color");
+  const search = el("input", "", ""); search.id = "effectsearch"; search.oninput = fillEffects;
+  add("Search effects (fire, gold, ocean…)", search);
+  const effect = el("select", "", ""); effect.id = "f_effect"; add("Moving background effect", effect); fillEffects();
+  fileChoice("bg_media", "Or your own video / GIF (replaces the effect)", "video/*,image/gif,image/webp,.mkv,.wmv");
+  fileChoice("image", "Custom background image", "image/*");
+  box("text_color", "Lyrics text color", "color"); box("title_color", "Song title color", "color");
+  box("font_size", "Font size (18 to 120)", "number", 18, 120);
+  choice("font", "Font family", look.options.fonts.includes(v.font) ? look.options.fonts : [v.font, ...look.options.fonts]);
+  $("fields").append(el("h3", "", "Background Visual Adjustments"));
+  ADJUST.forEach(([n, l, , low, high]) => slider(n, l, low, high));
+  $("fields").append(el("button", "", "Default Settings", () => ADJUST.forEach(([n, , d]) => {
+    $("f_" + n).value = d; $("f_" + n).oninput(); })));
+  $("fields").append(el("h3", "", "Lyrics Animation & Timing"));
+  choice("lyrics_in_effect", "Entrance (In) effect", look.options.in_effects);
+  choice("lyrics_out_effect", "Exit (Out) effect", look.options.out_effects);
+  choice("lyrics_direction", "Movement direction", ["None", "Left", "Right", "Top", "Bottom"]);
+  box("lyrics_in_duration", "Entrance duration (ms)", "number", 80, 10000);
+  box("lyrics_out_duration", "Exit duration (ms)", "number", 80, 10000);
+  box("lyrics_in_delay", "Delay before entrance (ms)", "number", 0, 10000);
+  box("lyrics_out_delay", "Delay before exit (ms)", "number", 0, 10000);
+  const auto = el("input", "", ""); auto.type = "checkbox"; auto.id = "f_auto_transition"; auto.checked = v.auto_transition;
+  const line = el("label", "", "Auto Transition"); line.prepend(auto); $("fields").append(line);
+  $("fields").append(el("button", "", "Default animation", () => {
+    for (const [n, d] of [["lyrics_in_effect", "Fade In"], ["lyrics_out_effect", "Fade Out"], ["lyrics_direction", "Left"],
+      ["lyrics_in_duration", 650], ["lyrics_out_duration", 350], ["lyrics_in_delay", 0], ["lyrics_out_delay", 0]]) $("f_" + n).value = d;
+    auto.checked = false;
+  }));
+}
+$("effects").onclick = async () => {
+  lookSong = song() || null; say("Loading settings…");
+  try { look = await call("/api/change", {op: "style_info", old: lookSong}); }
+  catch (e) { say(e.status ? e.message : "Cannot reach the main PC."); return; }
+  say("");
+  $("looktitle").textContent = lookSong ? "Background for: " + lookSong.title : "Default Background & Effects";
+  $("looknote").textContent = "";
+  $("applysong").hidden = $("usedefault").hidden = !lookSong;
+  $("setdefault").textContent = lookSong ? "Set as default" : "Apply background & effects";
+  buildForm(); $("look").hidden = false; $("fields").scrollTop = 0;
+};
+async function applyLook(target) {
+  const values = {auto_transition: $("f_auto_transition").checked};
+  for (const name of Object.keys(look.values))
+    if (name !== "auto_transition") values[name] = $("f_" + name).value;
+  if (await change({op: "style", old: lookSong, target: target, values: values}, "Settings saved on the main PC.")) $("look").hidden = true;
+  else $("looknote").textContent = $("message").textContent;
+}
+$("applysong").onclick = () => applyLook("song");
+$("setdefault").onclick = () => applyLook("default");
+$("usedefault").onclick = () => applyLook("clear");
+$("lookx").onclick = $("lookcancel").onclick = () => { $("look").hidden = true; };
+
 setInterval(() => { if (connected && !busy && !document.hidden) load(); }, 3000);   // follow the main PC
 if (key) load();
 </script></body></html>

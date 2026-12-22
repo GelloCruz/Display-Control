@@ -4661,6 +4661,14 @@ class App:
         else:
             self.btn(footer, "Apply background & effects", apply, primary=True).pack(side="right", padx=4, pady=9)
 
+    def lyrics_options(self):
+        """The choices in Background & Effects, for the remote page."""
+        fonts = sorted({n for n in tkfont.families(self.root) if n and not n.startswith("@")}, key=str.casefold)
+        return {"effects": {m: effects_for_mode(m) for m in ("Praise", "Worship")},
+                "mode_defaults": DEFAULT_EFFECT_BY_MODE, "fonts": fonts,
+                "in_effects": ["None"] + LYRICS_ENTRANCE_EFFECTS, "out_effects": ["None"] + LYRICS_EXIT_EFFECTS,
+                "bg_keys": list(SONG_BG_KEYS), "style_file": LYRICS_STYLE_FILE}
+
     def refresh_lyrics_display(self):
         for d in self.windows.values():
             if d.mode=="lyrics":

@@ -1,6 +1,7 @@
-﻿# What's New in Display Control 1.1.14
+﻿# What's New in Display Control 1.1.15
 
-## New phone remote
-- The remote page now looks like the Saved Lyrics window.
-- Preview, Previous, Next, Present song and Close screen from your phone.
-- Song editor with the same text tools as on the PC.
+## Remote control
+- Background & Effects from your phone or laptop, including picture and video upload.
+- The preview shows the real screen while lyrics are live.
+- Fixed: tapping another lyric card while presenting now changes the slide.
+- Fixed: Previous and Next no longer get cut off on wide screens.
