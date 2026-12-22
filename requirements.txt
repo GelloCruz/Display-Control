@@ -2,3 +2,6 @@ mss
 pillow
 pywin32
 ffpyplayer
+imageio-ffmpeg
+numpy
+soundcard>=0.4.4

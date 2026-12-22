@@ -58,17 +58,43 @@ except ImportError:
 
 RESAMPLE = getattr(Image, "Resampling", Image).BILINEAR
 
+import camera_live
+
 THEMES = {
-    "dark": dict(BG="#14161a", CARD="#1e2127", FG="#f1f2f4", MUTED="#9aa1ad", ACCENT="#ffd400",
-                 ACCENT_TXT="#ffd400", GOOD="#4ade80", BAD="#ff6b6b", BTN="#2b2f37", BTN_HOVER="#3a3f49",
-                 INPUT="#0d0e11", BORDER="#343942", ON_ACCENT="#14161a", PANEL="#101215", ROW="#232831",
-                 ROW_CUR="#3b3318", THUMB_LINE="#3a3f49", DANGER_HOVER="#5a2a2e"),
-    "light": dict(BG="#eef0f3", CARD="#ffffff", FG="#16181d", MUTED="#5d6470", ACCENT="#ffd400",
-                  ACCENT_TXT="#8a6500", GOOD="#15803d", BAD="#c62828", BTN="#e3e6eb", BTN_HOVER="#d3d8df",
-                  INPUT="#ffffff", BORDER="#cfd4dc", ON_ACCENT="#16181d", PANEL="#e6e9ee", ROW="#f3f5f8",
-                  ROW_CUR="#fff0b3", THUMB_LINE="#c5cbd4", DANGER_HOVER="#f5d0d0"),
+    "dark": dict(BG="#1c1d21", CARD="#272a31", FG="#e6e7ea", MUTED="#b0b5c0", ACCENT="#3864c8",
+                 ACCENT_TXT="#8fb0ff", GOOD="#4ade80", BAD="#ff9292", BTN="#3b3f4a", BTN_HOVER="#4a4f5c",
+                 INPUT="#191a1e", BORDER="#40444f", ON_ACCENT="#ffffff", PANEL="#20222a", ROW="#2e313a",
+                 ROW_CUR="#2b3d68", THUMB_LINE="#4a4f5c", DANGER_HOVER="#6a2d33"),
+    "light": dict(BG="#e5e6e9", CARD="#f7f7f8", FG="#1b1d22", MUTED="#585d68", ACCENT="#2f5bbd",
+                  ACCENT_TXT="#2450a8", GOOD="#0f6a30", BAD="#a81d1d", BTN="#dcdee3", BTN_HOVER="#cbced5",
+                  INPUT="#ffffff", BORDER="#c3c6ce", ON_ACCENT="#ffffff", PANEL="#e9eaee", ROW="#eeeff2",
+                  ROW_CUR="#cfdcf7", THUMB_LINE="#b9bdc6", DANGER_HOVER="#f5d0d0"),
 }
-THEME_CHOICES = (("dark", "Dark"), ("light", "Light"), ("system", "Match Windows"))
+
+
+def _dark_theme(bg, card, panel, btn, hover, inp, border, accent, accent_txt, row_cur, on_accent="#ffffff"):
+    return dict(THEMES["dark"], BG=bg, CARD=card, PANEL=panel, ROW=btn, BTN=btn, BTN_HOVER=hover, INPUT=inp,
+                BORDER=border, THUMB_LINE=hover, ACCENT=accent, ACCENT_TXT=accent_txt, ROW_CUR=row_cur,
+                ON_ACCENT=on_accent)
+
+
+THEMES.update({
+    "midnight": _dark_theme("#0f1624", "#182235", "#131c2d", "#25324a", "#32425f", "#0b111c", "#2e3d58",
+                            "#2a6fc9", "#8cc2ff", "#1f3b63"),
+    "purple": _dark_theme("#191523", "#251f33", "#1f1a2c", "#393050", "#483d64", "#120f1a", "#40365a",
+                          "#7c4dce", "#c3a6ff", "#40296b"),
+    "forest": _dark_theme("#131b17", "#1d2922", "#18221d", "#2c3d33", "#3a5043", "#0d130f", "#34483c",
+                          "#24794f", "#7fdba8", "#1f4a34"),
+    "crimson": _dark_theme("#1d1416", "#2b1d20", "#24181b", "#422b30", "#55383e", "#150e10", "#4a3137",
+                           "#b83248", "#ff9aa8", "#5a222d"),
+    "amber": _dark_theme("#14161a", "#1e2127", "#181b20", "#2b2f37", "#3a3f49", "#0d0e11", "#343942",
+                         "#ffd400", "#ffd400", "#3b3318", on_accent="#14161a"),
+    "contrast": _dark_theme("#000000", "#0d0d0d", "#000000", "#262626", "#404040", "#000000", "#8c8c8c",
+                            "#ffd400", "#ffe45c", "#4d4000", on_accent="#000000"),
+})
+THEME_CHOICES = (("dark", "Dark"), ("light", "Light"), ("system", "Match Windows"),
+                 ("midnight", "Midnight blue"), ("purple", "Purple"), ("forest", "Forest green"),
+                 ("crimson", "Crimson"), ("amber", "Classic amber"), ("contrast", "High contrast"))
 SCALE_CHOICES = ((90, "Small (90%)"), (100, "Normal (100%)"), (115, "Large (115%)"), (130, "Extra large (130%)"))
 DEFAULT_UI_FONT = "Segoe UI"
 DEFAULT_DIGITS_FONT = "Impact"
@@ -128,6 +154,10 @@ def apply_appearance(root, settings):
         st.map("TCombobox", fieldbackground=[("readonly", INPUT)], foreground=[("readonly", FG)],
                selectbackground=[("readonly", INPUT)], selectforeground=[("readonly", FG)],
                background=[("active", BTN_HOVER)])
+        for bar in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+            st.configure(bar, background=BTN, troughcolor=INPUT, bordercolor=BORDER, arrowcolor=MUTED,
+                         lightcolor=BTN, darkcolor=BTN)
+            st.map(bar, background=[("active", BTN_HOVER)])
         root.option_add("*TCombobox*Listbox.background", INPUT)
         root.option_add("*TCombobox*Listbox.foreground", FG)
         root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
@@ -2265,8 +2295,10 @@ class DisplayWindow:
         self._last_tick = began
         self.lyrics_phase += 0.045 * speed * step / 0.065     # same effect speed at any frame rate
         self.draw_lyrics()
-        smooth = style.get("bg_media") or getattr(self, "_lyrics_transition", None)
-        wait = max(8, 33 - int((time.time() - began) * 1000)) if smooth else 65
+        # Target 60 FPS. Tk's event loop and the display's refresh rate remain the
+        # practical limits; schedule from frame start to avoid accumulating drift.
+        elapsed_ms = (time.time() - began) * 1000.0
+        wait = max(1, int(16.667 - elapsed_ms))
         self.lyrics_tick = self.win.after(wait, self.animate_lyrics)
 
     def refresh_lyrics(self):
@@ -2449,6 +2481,7 @@ class PptController(threading.Thread):
         self.cmds = queue.Queue()
         self.events = queue.Queue()
         self.count = 0
+        self.hwnd = 0
 
     @staticmethod
     def _com(fn, tries=4):
@@ -2514,6 +2547,7 @@ class PptController(threading.Thread):
         if not hwnd:
             print("Could not find the PowerPoint slide show window")
             return
+        self.hwnd = int(hwnd)
         try:
             for _ in range(3):  # PowerPoint sometimes re-places the window right after it opens
                 win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, int(left), int(top), int(w), int(h),
@@ -2522,9 +2556,36 @@ class PptController(threading.Thread):
         except Exception as e:
             print("Could not move PowerPoint slideshow:", e)
 
-    def _run_command(self, cmd, show):
+    def _run_command(self, cmd, show, pres=None):
         try:
             kind = cmd[0]
+            if kind == "restore":
+                # Re-open the slide show if its window was closed, or restore it if
+                # Windows merely minimized/covered it. Keep this on the COM owner thread.
+                if self._index(show) is None and pres is not None:
+                    show = self._com(lambda: pres.SlideShowSettings.Run())
+                    self._position(show, pres)
+                else:
+                    try:
+                        import win32gui, win32con
+                        hwnd = int(getattr(show, "HWND", 0) or self.hwnd)
+                        if hwnd and win32gui.IsWindow(hwnd):
+                            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                            _, left, top, w, h = self.mon
+                            win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, int(left), int(top),
+                                                  int(w), int(h), win32con.SWP_SHOWWINDOW)
+                            try:
+                                win32gui.SetForegroundWindow(hwnd)
+                            except Exception:
+                                pass
+                        elif pres is not None:
+                            show = self._com(lambda: pres.SlideShowSettings.Run())
+                            self._position(show, pres)
+                    except Exception:
+                        if pres is not None:
+                            show = self._com(lambda: pres.SlideShowSettings.Run())
+                            self._position(show, pres)
+                return show
             if kind == "next":
                 idx = self._index(show)
                 if idx is None:
@@ -2559,6 +2620,10 @@ class PptController(threading.Thread):
             import win32com.client
             pythoncom.CoInitialize()
             app = win32com.client.DispatchEx("PowerPoint.Application")
+            # PowerPoint rejects app.Visible = False on some Office installations
+            # ("Hiding the application window is not allowed"). Keep the COM
+            # application visible to Office, but minimize its editor window after
+            # launching the separate slide-show window.
             app.Visible = True
             stage = "opening the presentation"
             pres = app.Presentations.Open(FileName=self.path, ReadOnly=True, Untitled=False, WithWindow=False)
@@ -2571,6 +2636,12 @@ class PptController(threading.Thread):
                 except Exception as e:
                     print(f"Could not set {attr}:", e)
             show = st.Run()
+            # Minimize only the PowerPoint editor/application window. The slide-show
+            # has its own window and is positioned/restored independently below.
+            try:
+                app.WindowState = 2  # ppWindowMinimized
+            except Exception as e:
+                print("Could not minimize PowerPoint editor window:", e)
             self._position(show, pres)
             self.count = int(pres.Slides.Count)
             self.events.put(("started", self.count))
@@ -2583,7 +2654,7 @@ class PptController(threading.Thread):
                 if cmd:
                     if cmd[0] == "end":
                         break
-                    self._run_command(cmd, show)
+                    show = self._run_command(cmd, show, pres) or show
                 idx = self._index(show)
                 if idx is None:
                     fail += 1
@@ -2620,11 +2691,11 @@ class PreviewWorker(threading.Thread):
     """Takes the screenshots for the live previews and builds the small pictures on a background
     thread, so Tk never waits for them.
 
-    Each display is refreshed at its own speed: fast (about 20 fps) while something is moving on it
-    (a video, an animation, a mirror) and slowly (twice a second) while the picture is still."""
+    Captures active displays at a 60 FPS target. Actual capture rate depends on desktop
+    compositor, display refresh, GPU, and the cost of reading/resizing each monitor."""
 
-    SLOW, MOTION = 0.5, 0.05      # seconds between refreshes: still picture / moving picture
-    VIDEO = 0.2                   # a playing video: capturing its screen 20x a second costs video frames
+    SLOW, MOTION = 0.5, 1.0 / 60.0
+    VIDEO = 1.0 / 60.0
     HOLD = 1.5                    # keep the fast rate this long after the last change
 
     def __init__(self, app):
@@ -2871,15 +2942,15 @@ class App:
 
     def btn(self, parent, text, cmd, big=False, primary=False, small=False, danger=False, width=None):
         if primary:
-            bg, fg, hover = ACCENT, ON_ACCENT, mix(ACCENT, "#ffffff", 0.3)
+            bg, fg, hover = ACCENT, ON_ACCENT, mix(ACCENT, "#000000" if ON_ACCENT == "#ffffff" else "#ffffff", 0.2)
         elif danger:
             bg, fg, hover = BTN, BAD, DANGER_HOVER
         else:
             bg, fg, hover = BTN, FG, BTN_HOVER
         b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=hover, activeforeground=fg,
                       relief="flat", bd=0, cursor="hand2", highlightthickness=0,
-                      font=(UI_FONT, 20 if big else 10, "bold" if (big or primary) else "normal"),
-                      padx=8 if small else 16, pady=16 if big else 7, width=width or 0)
+                      font=(UI_FONT, 13 if big else 10, "bold" if big else "normal"),
+                      padx=10 if small else 16, pady=8 if big else 4, width=width or 0)
         b.bind("<Enter>", lambda e: b.config(bg=hover))
         b.bind("<Leave>", lambda e: b.config(bg=bg))
         return b
@@ -2898,33 +2969,48 @@ class App:
         c = self.page.inner
 
         top = tk.Frame(c, bg=BG)
-        top.pack(fill="x", padx=16, pady=(16, 0))
-        tk.Label(top, text="Display Control", font=(UI_FONT, 20, "bold"), bg=BG, fg=FG).pack(side="left")
-        self.mouse_lbl = tk.Label(top, text="", bg=BG, fg=ACCENT_TXT, font=(UI_FONT, 10), width=34, anchor="e")
+        top.pack(fill="x", padx=16, pady=(10, 8))
+        tk.Label(top, text="Display Control", font=(UI_FONT, 14, "bold"), bg=BG, fg=FG).pack(side="left")
+        self.btn(top, "⚙  Settings", self.open_settings, small=True).pack(side="right")
+        self.btn(top, "Check for updates", self.check_for_updates, small=True).pack(side="right", padx=6)
+
+        bar = self.card(c, fill="x", padx=16)
+
+        def group(title):
+            tk.Label(bar, text=title, bg=CARD, fg=MUTED, font=(UI_FONT, 9)).pack(side="left", padx=(10, 4))
+
+        def add(text, command):
+            button = self.btn(bar, text, command, small=True)
+            button.pack(side="left", padx=2, pady=6)
+            return button
+
+        self.btn(bar, "Close all", self.close_all, small=True, danger=True).pack(side="right", padx=8, pady=6)
+        group("Displays")
+        add("Identify", self.identify)
+        add("Refresh", self.refresh)
+        self.test_btn = add("Test mode", self.open_test_mode)
+        tk.Frame(bar, bg=BORDER, width=1).pack(side="left", fill="y", padx=(8, 0), pady=6)
+        group("Remote")
+        add("Remote access", self.open_remote_access)
+        add("Control another PC", self.open_remote_control)
+        add("Camera & Live", lambda: camera_live.open_window(
+            self, {k: globals()[k] for k in ("BG", "CARD", "PANEL", "BTN", "FG", "MUTED", "INPUT")}, DATA_DIR / "camera_settings.json"))
+
+        status = tk.Frame(c, bg=BG)
+        status.pack(fill="x", padx=16, pady=(4, 0))
+        self.bar_status = tk.Label(status, text="", bg=BG, fg=ACCENT_TXT, font=(UI_FONT, 9))
+        self.bar_status.pack(side="left")
+        self.mouse_lbl = tk.Label(status, text="", bg=BG, fg=MUTED, font=(UI_FONT, 9), width=34, anchor="e")
         self.mouse_lbl.pack(side="right")
-        tk.Label(c, text="Send slides, timers, messages and media to any screen.", bg=BG, fg=MUTED,
-                 font=(UI_FONT, 10), anchor="w").pack(fill="x", padx=16, pady=(0, 8))
-        bar = tk.Frame(c, bg=BG)
-        bar.pack(fill="x", padx=16, pady=(0, 6))
-        self.btn(bar, "⚙  Settings", self.open_settings, small=True).pack(side="left")
-        self.btn(bar, "Identify displays", self.identify, small=True).pack(side="left", padx=6)
-        self.btn(bar, "Refresh displays", self.refresh, small=True).pack(side="left")
-        self.btn(bar, "Check for Updates", self.check_for_updates, small=True).pack(side="left", padx=6)
-        self.btn(bar, "Close all", self.close_all, small=True, danger=True).pack(side="left", padx=6)
-        self.test_btn = self.btn(bar, "Test mode", self.open_test_mode, small=True)
-        self.test_btn.pack(side="left")
-        self.btn(bar, "Remote access", self.open_remote_access, small=True).pack(side="left", padx=(6, 0))
-        self.btn(bar, "Control another PC", self.open_remote_control, small=True).pack(side="left", padx=(6, 0))
-        self.bar_status = tk.Label(bar, text="", bg=BG, fg=ACCENT_TXT, font=(UI_FONT, 10))
-        self.bar_status.pack(side="left", padx=10)
 
         self.panels_frame = tk.Frame(c, bg=BG)
         self.panels_frame.pack(fill="x", padx=6)
         self.build_panels()
 
         box = self.card(c, fill="x", padx=16, pady=14)
-        tk.Label(box, text="Timer", bg=CARD, fg=FG, font=(UI_FONT, 13, "bold")).pack(anchor="w", padx=14, pady=(12, 0))
-        self.digits = tk.Label(box, text=fmt(self.remaining), bg="black", fg="white", font=(DIGITS_FONT, 54))
+        tk.Label(box, text="Timer", bg=PANEL, fg=FG, font=(UI_FONT, 10, "bold"), anchor="w",
+                 padx=10, pady=5).pack(fill="x")
+        self.digits = tk.Label(box, text=fmt(self.remaining), bg="black", fg="white", font=(DIGITS_FONT, 48))
         self.digits.pack(fill="x", padx=14, pady=10)
         row = tk.Frame(box, bg=CARD)
         row.pack(fill="x", padx=14)
@@ -3317,7 +3403,7 @@ class App:
         if len(self.mons) < 2:
             tk.Label(self.panels_frame, bg=BG, fg=BAD, font=(UI_FONT, 11), wraplength=max(200, self.page_width - 60),
                      justify="left",
-                     text="Only one display was found. In Windows, press Win+P and choose Extend, then click Refresh displays."
+                     text="Only one display was found. In Windows, press Win+P and choose Extend, then click Refresh."
                      ).grid(row=0, column=0, columnspan=max(1, self.cols), padx=8, pady=4, sticky="w")
         cols = max(1, self.cols)
         for c in range(cols):
@@ -3326,12 +3412,12 @@ class App:
         for n, m in enumerate(self.mons):
             f = tk.Frame(self.panels_frame, bg=CARD, highlightthickness=2, highlightbackground=BORDER)
             f.grid(row=1 + n // cols, column=n % cols, padx=8, pady=8, sticky="nsew")
-            hr = tk.Frame(f, bg=CARD)
-            hr.pack(fill="x", padx=10, pady=(10, 0))
-            tk.Label(hr, text=self.display_name(m), bg=CARD, fg=FG, font=(UI_FONT, 12, "bold")).pack(side="left")
-            tk.Label(hr, text=f"{m.w}×{m.h}", bg=CARD, fg=MUTED, font=(UI_FONT, 10)).pack(side="left", padx=8)
+            hr = tk.Frame(f, bg=PANEL, padx=10, pady=4)
+            hr.pack(fill="x")
+            tk.Label(hr, text=self.display_name(m), bg=PANEL, fg=FG, font=(UI_FONT, 10, "bold")).pack(side="left")
+            tk.Label(hr, text=f"{m.w}×{m.h}", bg=PANEL, fg=MUTED, font=(UI_FONT, 10)).pack(side="left", padx=8)
             if m.virtual:
-                tk.Label(hr, text=" TEST ", bg=GOOD, fg="black", font=(UI_FONT, 8, "bold")).pack(side="right")
+                tk.Label(hr, text=" TEST ", bg=GOOD, fg=INPUT, font=(UI_FONT, 8, "bold")).pack(side="right")
             if m.is_main:
                 tk.Label(hr, text=" MAIN ", bg=ACCENT, fg=ON_ACCENT, font=(UI_FONT, 8, "bold")).pack(side="right")
             ph = max(60, int(pw * m.h / m.w))
@@ -3364,7 +3450,8 @@ class App:
                     menu.add_command(label=self.display_name(s), command=lambda s=s, m=m: self.show(m, "mirror", s.idx))
             mb["menu"] = menu
             mb.pack(side="left", padx=(0, 4), fill="x", expand=True)
-            for text, cmd in (("Lyrics", lambda m=m: self.open_lyrics_library(m)),
+            for text, cmd in (("Show Current PPT", self.show_current_powerpoint),
+                              ("Lyrics", lambda m=m: self.open_lyrics_library(m)),
                               ("Duplicate to…", lambda m=m: self.duplicate_to_multiple(m)),
                               ("Rename", lambda m=m: self.rename_display(m)),
                               ("Close", lambda m=m: self.close_display(m.idx))):
@@ -3482,11 +3569,11 @@ class App:
         self.draw_lyrics_manager_preview()
 
     def add_folder_row(self, name, count, is_open, searching):
-        bg = "#2b313c"
+        bg = BTN_HOVER if THEMES["light"]["BG"] == BG else BTN
         row = tk.Frame(self.lyrics_list_frame, bg=bg, cursor="hand2")
         row.pack(fill="x", pady=(4, 0))
         if not searching:
-            for text, cmd, color in (("Delete", self.delete_folder, "#ff7b7b"), ("Rename", self.rename_folder, FG)):
+            for text, cmd, color in (("Delete", self.delete_folder, BAD), ("Rename", self.rename_folder, FG)):
                 link = tk.Label(row, text=text, bg=bg, fg=color, font=(UI_FONT, 8), padx=5)
                 link.pack(side="right")
                 link.bind("<Button-1>", lambda e, c=cmd: (c(name), "break")[1])
@@ -3532,8 +3619,13 @@ class App:
         tk.Label(head, text="SAVED LYRICS", bg=CARD, fg=FG, font=(UI_FONT, 16, "bold")).pack(side="left", padx=10, pady=10)
         tk.Label(head, text=f"Presenting to {self.display_name(mon)}", bg=CARD, fg=MUTED).pack(side="right", padx=10)
         body = tk.Frame(win, bg=BG); body.pack(fill="both", expand=True, padx=12, pady=(0,12))
-        left = tk.Frame(body, bg=CARD, width=max(220, min(360, int(ww * .36))))
-        left.pack(side="left", fill="y", padx=(0,10)); left.pack_propagate(False)
+        # The bar between the two panels can be dragged to resize them.
+        panes = tk.PanedWindow(body, orient="horizontal", bg=BG, bd=0, sashwidth=8,
+                               sashrelief="flat", sashcursor="sb_h_double_arrow", opaqueresize=True)
+        panes.pack(fill="both", expand=True)
+        left = tk.Frame(panes, bg=CARD)
+        left.pack_propagate(False)
+        panes.add(left, width=max(220, min(360, int(ww * .36))), minsize=220, stretch="never")
         tk.Label(left, text="Find a song", bg=CARD, fg=FG, font=(UI_FONT, 10, "bold")).pack(anchor="w", padx=10,pady=(10,4))
         self.lyrics_search_var = tk.StringVar()
         ent=tk.Entry(left,textvariable=self.lyrics_search_var,bg=INPUT,fg=FG,insertbackground=FG,relief="flat",font=(UI_FONT,11),width=28)
@@ -3546,14 +3638,14 @@ class App:
         self.lyrics_expanded_index = None
         self._lyrics_accordion_initialized = True
         self.btn(left, "＋ New Folder", self.new_folder, small=True).pack(fill="x", padx=10, pady=(0, 4))
-        list_shell = tk.Frame(left, bg="#0b0d11")
+        list_shell = tk.Frame(left, bg=INPUT)
         list_shell.pack(fill="both", expand=True, padx=10, pady=4)
-        self.lyrics_list_canvas = tk.Canvas(list_shell, bg="#0b0d11", highlightthickness=0, bd=0)
+        self.lyrics_list_canvas = tk.Canvas(list_shell, bg=INPUT, highlightthickness=0, bd=0)
         list_scroll = ttk.Scrollbar(list_shell, orient="vertical", command=self.lyrics_list_canvas.yview)
         self.lyrics_list_canvas.configure(yscrollcommand=list_scroll.set)
         list_scroll.pack(side="right", fill="y")
         self.lyrics_list_canvas.pack(side="left", fill="both", expand=True)
-        self.lyrics_list_frame = tk.Frame(self.lyrics_list_canvas, bg="#0b0d11")
+        self.lyrics_list_frame = tk.Frame(self.lyrics_list_canvas, bg=INPUT)
         self._lyrics_list_window = self.lyrics_list_canvas.create_window(
             (0, 0), window=self.lyrics_list_frame, anchor="nw")
         def fit_lyrics_list_region(_e=None):
@@ -3578,13 +3670,26 @@ class App:
                 pass
 
         self.lyrics_list_frame.bind("<Configure>", fit_lyrics_list_region)
-        self.lyrics_list_canvas.bind("<Configure>", lambda e: (self.lyrics_list_canvas.itemconfigure(
-            self._lyrics_list_window, width=e.width), fit_lyrics_list_region()))
+        list_size = {"width": 0, "job": None}
+        def rewrap_list():                # song names and lyrics wrap to the new panel width
+            list_size["job"] = None
+            if self.lyrics_list_canvas.winfo_exists():
+                self.refresh_lyrics_list()
+        def on_list_resize(e):
+            self.lyrics_list_canvas.itemconfigure(self._lyrics_list_window, width=e.width)
+            fit_lyrics_list_region()
+            if e.width != list_size["width"]:
+                list_size["width"] = e.width
+                if list_size["job"]:
+                    win.after_cancel(list_size["job"])
+                list_size["job"] = win.after(150, rewrap_list)
+        self.lyrics_list_canvas.bind("<Configure>", on_list_resize)
         self.wheel_targets[str(win)] = lyrics_list_wheel
         actions=tk.Frame(left,bg=CARD); actions.pack(fill="x",padx=8,pady=8)
         for label,fn in (("＋ New",self.new_lyric),("Edit",self.edit_lyric),("Delete",self.delete_lyric)):
             self.btn(actions,label,fn,small=True).pack(side="left",padx=2,expand=True,fill="x")
-        right=tk.Frame(body,bg=CARD); right.pack(side="left",fill="both",expand=True)
+        right=tk.Frame(panes,bg=CARD)
+        panes.add(right, minsize=360, stretch="always")
         tk.Label(right,text="PRESENTATION PREVIEW",bg=CARD,fg=MUTED,font=(UI_FONT,10,"bold")).pack(anchor="w",padx=12,pady=(12,5))
         self.lyrics_preview=tk.Canvas(right,bg=self.lyrics_style.get("background","#081326"),highlightthickness=0,relief="flat",height=260)
         self.lyrics_preview.pack(fill="both",expand=True,padx=12,pady=5)
@@ -3787,7 +3892,7 @@ class App:
             child.destroy()
 
         if not self.lyrics_filtered and (q or not self.lyrics_folders):
-            tk.Label(self.lyrics_list_frame, text="No saved songs found", bg="#0b0d11",
+            tk.Label(self.lyrics_list_frame, text="No saved songs found", bg=INPUT,
                      fg=MUTED, font=(UI_FONT, 10), pady=18).pack(fill="x")
         # folders first, then songs that are in no folder; a search opens every folder with a match
         rows = []
@@ -3805,7 +3910,7 @@ class App:
         rows.extend(loose)
         for index in rows:
             if index is None:
-                tk.Label(self.lyrics_list_frame, text="Not in a folder", bg="#0b0d11", fg=MUTED,
+                tk.Label(self.lyrics_list_frame, text="Not in a folder", bg=INPUT, fg=MUTED,
                          font=(UI_FONT, 9), anchor="w", padx=7).pack(fill="x", pady=(8, 0))
                 continue
             if isinstance(index, tuple):
@@ -3815,8 +3920,8 @@ class App:
             indent = (14, 0) if song.get("folder") else 0
             expanded = index == self.lyrics_expanded_index
             selected = index == self.lyrics_selected_index
-            bar_bg = "#ffd900" if selected and expanded else ("#e7c400" if selected else "#191c22")
-            bar_fg = "#171717" if selected else FG
+            bar_bg = ACCENT if selected else BTN
+            bar_fg = ON_ACCENT if selected else FG
             bar = tk.Frame(self.lyrics_list_frame, bg=bar_bg, cursor="hand2")
             bar.pack(fill="x", pady=(2, 0), padx=indent)
             title = tk.Label(bar, text=song.get("title", "Untitled song"), bg=bar_bg,
@@ -3830,19 +3935,19 @@ class App:
                 widget.bind("<Double-Button-1>", lambda e, idx=index: (self.present_lyric_song(idx), "break")[1])
 
             if expanded:
-                section_host = tk.Frame(self.lyrics_list_frame, bg="#101216", padx=7, pady=6)
+                section_host = tk.Frame(self.lyrics_list_frame, bg=PANEL, padx=7, pady=6)
                 section_host.pack(fill="x", pady=(0, 5), padx=indent)
                 sections = [part.strip() for part in re.split(r"\n\s*\n", song.get("lyrics", "").strip()) if part.strip()]
                 if not sections:
-                    tk.Label(section_host, text="No lyric sections", bg="#101216", fg=MUTED,
+                    tk.Label(section_host, text="No lyric sections", bg=PANEL, fg=MUTED,
                              font=(UI_FONT, 9), pady=8).pack(fill="x")
                 for page_no, section in enumerate(sections):
-                    card = tk.Frame(section_host, bg="#171a20", highlightthickness=1,
+                    card = tk.Frame(section_host, bg=ROW, highlightthickness=1,
                                     highlightbackground="#a92727", cursor="hand2")
                     card.pack(fill="x", pady=4)
-                    card_bg = "#252a33" if (selected and page_no == self.lyrics_page) else "#171a20"
+                    card_bg = ROW_CUR if (selected and page_no == self.lyrics_page) else ROW
                     card.configure(bg=card_bg)
-                    card_label = tk.Label(card, text=section, bg=card_bg, fg="#f0f0f0",
+                    card_label = tk.Label(card, text=section, bg=card_bg, fg=FG,
                                           font=(UI_FONT, 9), justify="left", anchor="w",
                                           wraplength=max(180, self.lyrics_list_canvas.winfo_width() - 65),
                                           padx=9, pady=9)
@@ -4147,6 +4252,8 @@ class App:
         self._default_bg = {k: self.lyrics_style.get(k, "" if k in ("image", "bg_media") else 100)
                             for k in SONG_BG_KEYS}
         self._editing_song = song
+        opened_style = json.loads(json.dumps(self.lyrics_style))     # for Cancel
+        saved = [False]
         if song:
             self.lyrics_style.update(song.get("bg") or {})
         win = tk.Toplevel(self.lyrics_manager)
@@ -4192,6 +4299,9 @@ class App:
             if event.widget is win:
                 self.wheel_targets.pop(str(win), None)
                 if self._default_bg is not None:      # closed: put the shared default back
+                    if not saved[0]:                  # drop every change that was only previewed
+                        self.lyrics_style.clear()
+                        self.lyrics_style.update(opened_style)
                     self.lyrics_style.update(self._default_bg)
                     self._default_bg = self._editing_song = None
                     self.refresh_lyrics_display()
@@ -4455,7 +4565,7 @@ class App:
             auto_transition_var.set(enabled)
             self.lyrics_style["auto_transition"] = enabled
             auto_transition_btn.configure(text=("Auto Transition: ON" if enabled else "Auto Transition"),
-                                          bg=(ACCENT if enabled else CARD))
+                                          bg=(ACCENT if enabled else BTN), fg=(ON_ACCENT if enabled else FG))
             self.refresh_lyrics_display()
             self.draw_lyrics_manager_preview()
         auto_transition_btn = self.btn(anim_footer,
@@ -4635,12 +4745,9 @@ class App:
                             x["bg"] = value
                         return
                     self._default_bg = chosen_bg
-                elif song is not None and target != "default":
+                elif song is not None and target == "song":
                     previous = song.get("bg")
-                    if target == "song":
-                        song["bg"] = chosen_bg
-                    else:                                  # "clear": follow the default again
-                        song.pop("bg", None)
+                    song["bg"] = chosen_bg
                     if not self.save_lyrics():
                         if previous is None:
                             song.pop("bg", None)
@@ -4658,6 +4765,7 @@ class App:
                 tmp = LYRICS_STYLE_FILE.with_suffix(".json.tmp")
                 tmp.write_text(json.dumps(self.lyrics_style, indent=2), encoding="utf-8")
                 tmp.replace(LYRICS_STYLE_FILE)
+                saved[0] = True
                 win.destroy()          # redraws the display and preview with the saved choice
             except ValueError as exc:
                 messagebox.showwarning("Background settings", str(exc), parent=win)
@@ -4673,8 +4781,6 @@ class App:
         self.btn(footer, "Cancel", win.destroy).pack(side="right", padx=(4, 14), pady=9)
         if song:
             self.btn(footer, "Apply to this song", lambda: apply("song"), primary=True).pack(side="right", padx=4, pady=9)
-            self.btn(footer, "Set as default", apply, small=True).pack(side="right", padx=4, pady=9)
-            self.btn(footer, "Use default", lambda: apply("clear"), small=True).pack(side="left", padx=(14, 4), pady=9)
         else:
             self.btn(footer, "Apply background & effects", apply, primary=True).pack(side="right", padx=4, pady=9)
 
@@ -4829,11 +4935,11 @@ class App:
 
     def build_media_card(self, parent):
         box = self.card(parent, fill="x", padx=16, pady=(0, 14))
-        head = tk.Frame(box, bg=CARD)
-        head.pack(fill="x", padx=14, pady=(12, 0))
-        tk.Label(head, text="Media", bg=CARD, fg=FG, font=(UI_FONT, 13, "bold")).pack(side="left")
+        head = tk.Frame(box, bg=PANEL, padx=10, pady=5)
+        head.pack(fill="x")
+        tk.Label(head, text="Media", bg=PANEL, fg=FG, font=(UI_FONT, 10, "bold")).pack(side="left")
         self.media_status = tk.Label(head, text="Nothing playing – use the Media button on a display.",
-                                     bg=CARD, fg=MUTED, anchor="w", justify="left", font=(UI_FONT, 10))
+                                     bg=PANEL, fg=MUTED, anchor="w", justify="left", font=(UI_FONT, 10))
         self.media_status.pack(side="left", padx=12, fill="x", expand=True)
 
         srow = tk.Frame(box, bg=CARD)
@@ -4994,6 +5100,24 @@ class App:
         self.ppt_ctl.start()
         self.bar_status.config(text="Starting PowerPoint…")
         self.root.after(80, lambda: self.pump_ppt(token))
+
+    def show_current_powerpoint(self):
+        """Bring back the current PowerPoint remote and slide show without asking for the file again."""
+        ctl = self.ppt_ctl
+        if ctl is None:
+            self.bar_status.config(text="No PowerPoint presentation is currently open.")
+            return
+        try:
+            if self.ppt_remote is None or not self.ppt_remote.winfo_exists():
+                self.open_powerpoint_remote(self.ppt_count or ctl.count)
+            else:
+                self.ppt_remote.deiconify()
+                self.ppt_remote.lift()
+                self.ppt_remote.focus_force()
+            ctl.cmds.put(("restore",))
+            self.bar_status.config(text="Showing current PowerPoint…")
+        except tk.TclError as e:
+            self.bar_status.config(text=f"Could not show PowerPoint: {e}")
 
     def stop_ppt(self):
         """Ask the controller thread to end the show and close PowerPoint (in the background)."""
@@ -5655,7 +5779,7 @@ class App:
         except Exception as e:
             print("pump error:", e)
         finally:
-            self.root.after(20, self.pump_preview)
+            self.root.after(16, self.pump_preview)
 
     def update_pointer(self):
         px, py = self.root.winfo_pointerxy()
@@ -5892,9 +6016,13 @@ class App:
         tk.Label(f, text="Theme", bg=CARD, fg=MUTED, anchor="w").pack(fill="x", padx=10)
         trow = tk.Frame(f, bg=CARD)
         trow.pack(fill="x", padx=10, pady=(0, 8))
-        for key, label in THEME_CHOICES:
-            tk.Radiobutton(trow, text=label, value=key, variable=v["theme"], bg=CARD, fg=FG, selectcolor=INPUT,
-                           activebackground=CARD, activeforeground=FG).pack(side="left", padx=(0, 14))
+        for i, (key, label) in enumerate(THEME_CHOICES):
+            cell = tk.Frame(trow, bg=CARD)
+            cell.grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 18), pady=1)
+            colors = THEMES.get(key)
+            tk.Frame(cell, bg=colors["ACCENT"] if colors else CARD, width=10, height=10).pack(side="left")
+            tk.Radiobutton(cell, text=label, value=key, variable=v["theme"], bg=CARD, fg=FG, selectcolor=INPUT,
+                           activebackground=CARD, activeforeground=FG).pack(side="left")
         try:
             families = sorted({n for n in tkfont.families(self.root) if not n.startswith("@")}, key=str.lower)
         except Exception:

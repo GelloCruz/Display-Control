@@ -39,7 +39,7 @@ jobs:
         shell: bash
         run: |
           python -m PyInstaller --noconfirm --clean --onedir --windowed --name DisplayControl --icon icon.ico \
-            --hidden-import pythoncom --hidden-import pywintypes \
+            --collect-all imageio_ffmpeg --collect-all soundcard --hidden-import pythoncom --hidden-import pywintypes \
             --hidden-import win32com --hidden-import win32com.client \
             --hidden-import win32gui --hidden-import win32con \
             --collect-submodules win32com --collect-all ffpyplayer \

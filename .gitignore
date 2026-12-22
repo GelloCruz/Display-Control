@@ -21,3 +21,8 @@ undertaker_entrance.mp3
 # local update announcement state
 last_seen_version.txt
 pending_update.json
+
+camera_settings.json
+lyrics_folders.json
+lyrics_style.json
+saved_lyrics.json

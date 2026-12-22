@@ -5,10 +5,10 @@ Run every screen from one Windows app. Send a PowerPoint, a countdown timer, a m
 **Download:** go to [Releases](../../releases/latest) and get `DisplayControl_Setup.exe`, then double-click it and choose Next and Install.
 
 ## Features
-- PowerPoint remote: next, previous, jump to any slide from thumbnails, with a current and next slide preview
+- PowerPoint remote: next, previous, jump to any slide from thumbnails, with a current and next slide preview; **Show Current PPT** restores the presentation and remote without choosing the file again
 - Saved Lyrics: keep a searchable song library with titles and lyrics, edit songs, and present each blank-line-separated verse/chorus as its own slide
 - Lyrics presentation: 48 entrance effects and 48 exit effects; 50 additional animated background themes available in both Praise and Worship palettes, plus the original effects; custom background image, colors, font and text size; configurable entrance/exit duration and delay; navigate with the remote buttons, arrow keys or Space
-- Live preview of every display; rename displays
+- Facebook Live camera streaming with separate microphone and desktop-audio mixer channels, live audio meters and capture warnings\n- Live preview of every display; rename displays
 - Countdown timer with alarm sound
 - Black screen and text messages
 - Video, audio and image playback with a seek bar, 10 second back and forward, pause and resume from the same spot, loop, mute and volume

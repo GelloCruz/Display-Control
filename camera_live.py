@@ -1,0 +1,1193 @@
+"""Camera & Live window: preview a camera and microphone, record, and stream to Facebook Live."""
+import atexit, collections, json, math, os, re, socket, subprocess, threading, time
+import tkinter as tk
+from tkinter import ttk, messagebox
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
+
+PW, PH = 960, 540
+FB_SERVER = "rtmps://live-api-s.facebook.com:443/rtmp/"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_window = None
+NO_MIC, NO_SOUND, NO_DISPLAY = "(no microphone)", "(off)", "(none)"
+CAMERA_ONLY, FULL, CORNER = "(camera only)", "Full screen", "Small, over the camera"
+SOUND_ON = "(on)"                               # record the default speaker or earphones
+CHUNK = 1024
+FOLDER = Path.home() / "Videos" / "Display Control"
+SIZES = {"480p": (854, 480), "720p": (1280, 720), "1080p": (1920, 1080),
+         "1440p (recording only)": (2560, 1440)}
+RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+
+
+def output_dimensions(cfg):
+    """Keep approximately the selected resolution's pixel budget at the chosen aspect ratio."""
+    base_width, base_height = SIZES.get(cfg.get("size", "720p"), SIZES["720p"])
+    ratio = cfg.get("ratio", "16:9")
+    try:
+        rw, rh = (float(part) for part in ratio.split(":", 1))
+        aspect = rw / rh
+    except (ValueError, ZeroDivisionError):
+        aspect = 16 / 9
+    # The selected resolution's short edge is the reference dimension. Portrait
+    # ratios rotate that reference so 720p portrait becomes 720x1280.
+    if aspect >= 1:
+        height = base_height
+        width = max(2, int(round(height * aspect / 2) * 2))
+    else:
+        width = base_height
+        height = max(2, int(round(width / aspect / 2) * 2))
+    return width, height
+
+
+def preview_dimensions(width, height):
+    """A light 960-pixel-long-edge preview with the exact output aspect ratio."""
+    scale = min(960 / width, 960 / height)
+    return max(2, int(round(width * scale / 2) * 2)), max(2, int(round(height * scale / 2) * 2))
+DEFAULTS = dict(cam="", mic="", speaker=SOUND_ON, soundver="2", mode="Auto", profile="Facebook Live - Stable",
+                size="720p", ratio="16:9", fps="30", stream_fps="30", vbitrate="3500", preset="ultrafast",
+                recording_format="MP4", abitrate="128", rate="48000", channels="Stereo",
+                micdb="0", spkdb="-8", micmute="", spkmute="", out="", source=CAMERA_ONLY, layout=FULL, keep=True)
+
+FB_PROFILES = {
+    "Custom": {},
+    "Facebook Live - Stable": dict(size="720p", stream_fps="30", vbitrate="3500",
+                                   preset="ultrafast", abitrate="128", rate="48000", channels="Stereo"),
+    "Facebook Live - Full HD": dict(size="1080p", stream_fps="30", vbitrate="5500",
+                                    preset="veryfast", abitrate="128", rate="48000", channels="Stereo"),
+    "Facebook Live - 1080p60": dict(size="1080p", stream_fps="60", vbitrate="8000",
+                                    preset="ultrafast", abitrate="128", rate="48000", channels="Stereo"),
+}
+
+
+def ffmpeg_exe():
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def list_devices():
+    out = subprocess.run([ffmpeg_exe(), "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+                         capture_output=True, encoding="utf-8", errors="replace",
+                         creationflags=NO_WINDOW, timeout=20).stderr
+    found = re.findall(r'"([^"]+)" \((video|audio)\)', out)
+    return [n for n, k in found if k == "video"], [n for n, k in found if k == "audio"]
+
+
+def camera_modes(cam):
+    """The picture sizes and frame rates this camera says it can deliver."""
+    out = subprocess.run([ffmpeg_exe(), "-hide_banner", "-list_options", "true", "-f", "dshow", "-i", "video=" + cam],
+                         capture_output=True, encoding="utf-8", errors="replace",
+                         creationflags=NO_WINDOW, timeout=20).stderr
+    modes = {"Auto": []}
+    for kind, name, size, fps in re.findall(
+            r"(vcodec|pixel_format)=(\S+)\s+min s=\S+ fps=\S+ max s=(\d+x\d+) fps=([\d.]+)", out):
+        modes[f"{size} @ {float(fps):g} fps, {name}"] = [
+            "-vcodec" if kind == "vcodec" else "-pixel_format", name, "-video_size", size, "-framerate", fps]
+    return modes
+
+
+def net_bytes():
+    """Total (received, sent) bytes of this PC, from Windows' own counters."""
+    out = subprocess.run(["netstat", "-e"], capture_output=True, encoding="utf-8", errors="replace",
+                         creationflags=NO_WINDOW, timeout=10).stdout
+    found = re.search(r"(\d+)[ \t]+(\d+)", out)          # the first row of numbers is bytes
+    return int(found[1]), int(found[2])
+
+
+def clock(seconds):
+    t = int(seconds)
+    return f"{t // 3600:02}:{t // 60 % 60:02}:{t % 60:02}"
+
+
+def draw_caption(canvas, text):
+    """White lyric line with a dark edge, centred near the bottom of the picture."""
+    width, height = canvas.size
+    draw, size = ImageDraw.Draw(canvas), height // 20
+    while True:
+        for name in ("seguisb.ttf", "segoeui.ttf", "arial.ttf", "DejaVuSans.ttf"):
+            try:
+                font = ImageFont.truetype(name, size)
+                break
+            except OSError:
+                font = ImageFont.load_default(size)
+        if size <= 16 or draw.textlength(text, font=font) <= width * 0.92:
+            break
+        size -= 2                                    # shrink long lines until they fit
+    draw.text((width / 2, height * 0.92), text, font=font, anchor="mm", fill="white",
+              stroke_width=max(2, size // 12), stroke_fill=(0, 0, 0, 220))
+
+
+def com_init():
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.ole32.CoInitializeEx(None, 0)
+
+
+def speakers():
+    """Speakers and earphones, the default first. Runs on its own thread so Windows COM does not clash."""
+    result = []
+    def work():
+        try:
+            import soundcard                      # first: it fails if COM was already started
+            com_init()
+            first = soundcard.default_speaker().name
+            result.append(sorted((d.name for d in soundcard.all_speakers()), key=lambda n: n != first))
+        except Exception as e:
+            result.append(e)
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(10)
+    if not result or isinstance(result[0], Exception):
+        raise RuntimeError(result[0] if result else "Windows did not answer")
+    return result[0]
+
+
+class Channel:
+    """Reads one sound device all the time. Microphones go through FFmpeg, desktop audio through soundcard."""
+    def __init__(self, name, loopback, errors):
+        self.name, self.loopback, self.errors = name, loopback, errors
+        self.gain, self.levels, self.ready, self.proc = 1.0, [-60.0, -60.0], False, None
+        # Buffer short Windows/WASAPI scheduling delays without unbounded latency.
+        self.chunks = collections.deque(maxlen=32)
+        self.alive = bool(name)
+        if self.alive:
+            threading.Thread(target=self.run, daemon=True).start()
+
+    def take(self, numpy, data):
+        # Some Windows audio drivers return mono even when stereo was requested.
+        # Normalize every source to two channels before the mixer combines it.
+        data = numpy.asarray(data, dtype="float32")
+        if data.ndim == 1:
+            data = numpy.column_stack((data, data))
+        elif data.ndim == 2 and data.shape[1] == 1:
+            data = numpy.repeat(data, 2, axis=1)
+        elif data.ndim == 2 and data.shape[1] > 2:
+            data = data[:, :2]
+        if data.ndim != 2 or data.shape[1] != 2:
+            raise RuntimeError(f"Unsupported audio format from {self.name}: {data.shape}")
+        data = data * self.gain
+        if len(data):
+            peaks = numpy.abs(data).max(axis=0)
+            self.levels = [max(-60.0, 20 * math.log10(float(p) + 1e-9)) for p in peaks]
+        self.chunks.append(data)
+
+    def run(self):
+        try:
+            import numpy
+            if self.loopback:
+                import soundcard                      # first: it fails if COM was already started
+                com_init()
+                device = soundcard.get_microphone(self.name, include_loopback=True)
+                with device.recorder(samplerate=48000, channels=2) as rec:
+                    while self.alive:
+                        self.take(numpy, rec.record(numframes=CHUNK))
+                return
+            # Prefer WASAPI via SoundCard for microphones. Unlike DirectShow, this
+            # captures from Windows' shared audio engine and avoids many USB/headset
+            # driver timestamp and buffer glitches. Capture small, steady 48 kHz blocks
+            # matching the mixer clock; keep DirectShow as a compatibility fallback.
+            import soundcard
+            com_init()
+            devices = soundcard.all_microphones(include_loopback=False)
+            wanted = self.name.casefold().strip()
+            device = next((d for d in devices if d.name.casefold().strip() == wanted), None)
+            if device is None:
+                # Device names can differ slightly between DirectShow and WASAPI.
+                # Use a unique normalized-name match only; never silently choose another mic.
+                normalize = lambda value: re.sub(r"[^a-z0-9]", "", value.casefold())
+                matches = [d for d in devices if normalize(d.name) == normalize(self.name)]
+                if len(matches) == 1:
+                    device = matches[0]
+            if device is not None:
+                try:
+                    with device.recorder(samplerate=48000, channels=2) as rec:
+                        while self.alive:
+                            data = rec.record(numframes=CHUNK)
+                            if data is None or len(data) == 0:
+                                continue
+                            self.take(numpy, data)
+                    return
+                except Exception as wasapi_error:
+                    if not self.alive:
+                        return
+                    self.errors.append(f"WASAPI microphone fallback ({self.name}): {wasapi_error}")
+            # DirectShow fallback for devices not exposed by WASAPI/SoundCard.
+            # Explicitly request 48 kHz stereo and use a moderate device buffer.
+            self.proc = subprocess.Popen(
+                [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-thread_queue_size", "512",
+                 "-f", "dshow", "-rtbufsize", "128M", "-audio_buffer_size", "50",
+                 "-i", "audio=" + self.name, "-vn", "-ac", "2", "-ar", "48000",
+                 "-f", "f32le", "pipe:1"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+            while self.alive:
+                raw = self.proc.stdout.read(CHUNK * 8)
+                if len(raw) < CHUNK * 8:
+                    break
+                self.take(numpy, numpy.frombuffer(raw, "<f4").reshape(-1, 2))
+            if self.alive:
+                reason = self.proc.stderr.read().decode("utf-8", "replace").strip()
+                self.errors.append(f"Microphone stopped: {reason[-200:]}")
+        except Exception as e:
+            source = "Desktop audio" if self.loopback else "Microphone"
+            self.errors.append(f"{source} capture failed ({self.name}): {e}")
+        finally:
+            self.close()
+
+    def close(self):
+        self.alive = False
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+
+
+class Mixer:
+    """Adds the channels together at a steady pace and sends the result to FFmpeg."""
+    def __init__(self):
+        self.channels, self.sink, self.alive = {}, None, True
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        import numpy
+        period = CHUNK / 48000
+        due = time.monotonic()
+        while self.alive:
+            due += period
+            time.sleep(max(0, due - time.monotonic()))
+            # Do not emit catch-up bursts after Windows briefly deschedules this
+            # thread; those bursts can sound like crackles in a live encoder.
+            now = time.monotonic()
+            if now - due > period:
+                due = now
+            total = numpy.zeros((CHUNK, 2), dtype="float32")
+            for ch in list(self.channels.values()):
+                # Pre-buffer four blocks to absorb small capture-thread delays.
+                if not ch.ready:
+                    if len(ch.chunks) >= 4:
+                        ch.ready = True
+                    else:
+                        continue
+                if ch.chunks:
+                    # Keep a safety buffer; trim only after a longer capture stall.
+                    if len(ch.chunks) > 8:
+                        while len(ch.chunks) > 6:
+                            ch.chunks.popleft()
+                    part = ch.chunks.popleft()
+                    if len(part) < CHUNK:
+                        padded = numpy.zeros((CHUNK, 2), dtype="float32")
+                        padded[:len(part)] = part
+                        part = padded
+                    elif len(part) > CHUNK:
+                        part = part[:CHUNK]
+                    total += part
+            sink = self.sink
+            if sink:
+                try:
+                    sink.sendall((numpy.clip(total, -1, 1) * 32767).astype("<i2").tobytes())
+                except OSError:
+                    self.sink = None
+
+    def accept(self, server):
+        try:
+            self.sink = server.accept()[0]
+        except OSError:
+            pass
+        finally:
+            server.close()
+
+
+def recording_format(cfg):
+    """Return a known FFmpeg muxer and extension for the selected recording format."""
+    formats = {"MP4": ("mp4", ".mp4"), "MKV": ("matroska", ".mkv"), "MOV": ("mov", ".mov")}
+    name = str(cfg.get("recording_format", "MP4")).strip().upper()
+    if name not in formats:
+        name = "MP4"                         # recover safely from old/edited settings files
+    muxer, extension = formats[name]
+    return name, muxer, extension
+
+
+def build_command(source, cfg, record=None, url=None, port=None, vport=None):
+    """One FFmpeg process does everything, because a camera can only be opened once."""
+    width, height = output_dimensions(cfg)
+    preview_width, preview_height = preview_dimensions(width, height)
+    graph = (f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={cfg['fps']},format=yuv420p[cam];"
+             f"[cam][{2 if record or url else 1}:v]overlay=eof_action=pass,format=yuv420p")
+    encode = bool(record or url)
+    if encode:
+        graph += f",split[encsrc][p];[encsrc]fps={cfg.get('stream_fps', '30')}[enc];[p]"
+    else:
+        graph += ","
+    # The UI refreshes at ~30 FPS; producing a 60 FPS preview only doubles
+    # scaling/pipe work while live and can compete with the Facebook encoder.
+    graph += f"scale={preview_width}:{preview_height}:flags=fast_bilinear,fps=30[pv]"
+    inputs = list(source)
+    if encode:
+        inputs += ["-thread_queue_size", "1024", "-f", "s16le",
+                   "-ar", "48000", "-ac", "2", "-i", f"tcp://127.0.0.1:{port}"]
+    inputs += ["-thread_queue_size", "8", "-f", "rawvideo", "-pix_fmt", "rgba", "-video_size", f"{width}x{height}",
+                "-framerate", "30", "-i", f"tcp://127.0.0.1:{vport}"]      # efficient 30 FPS screen capture; output is composed at 60 FPS
+    cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostats", "-y", *inputs, "-filter_complex", graph]
+    if encode:
+        rate = int(cfg["vbitrate"])
+        stream_fps = int(cfg.get("stream_fps", "30"))
+        cmd += ["-map", "[enc]", "-map", "1:a", "-c:v", "libx264", "-preset", cfg["preset"],
+                # Zero-latency encoding prevents B-frame/lookahead buffering from
+                # making the live picture trail the local preview.
+                "-tune", "zerolatency", "-bf", "0", "-refs", "1",
+                "-pix_fmt", "yuv420p", "-b:v", f"{rate}k", "-minrate", f"{rate}k",
+                "-maxrate", f"{rate}k", "-bufsize", f"{rate}k", "-r", str(stream_fps),
+                "-g", str(stream_fps * 2), "-keyint_min", str(stream_fps * 2), "-sc_threshold", "0",
+                "-c:a", "aac", "-b:a", f"{cfg['abitrate']}k", "-ar", cfg["rate"],
+                "-ac", "1" if cfg["channels"] == "Mono" else "2", "-flags", "+global_header"]
+        if record and url:
+            # The tee muxer is needed only when saving and streaming at the same time.
+            # Keep each destination's container explicit so MP4/MKV/MOV are not
+            # accidentally written using the stream's FLV container.
+            _, muxer, _ = recording_format(cfg)
+            record_path = re.sub(r"([\[\]|'])", r"\\\1", Path(record).as_posix())
+            live_url = re.sub(r"([\[\]|'])", r"\\\1", url)
+            cmd += ["-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0",
+                    "-f", "tee", f"[f={muxer}]{record_path}|[f=flv]{live_url}"]
+        elif record:
+            # For a normal recording, write directly to the selected container.
+            # This avoids unnecessary tee-muxer parsing and makes MP4 seekable
+            # immediately after FFmpeg finalizes the file.
+            _, muxer, _ = recording_format(cfg)
+            if muxer in ("mp4", "mov"):
+                # Explicit ISO-BMFF H.264 tag improves compatibility with Windows players.
+                cmd += ["-tag:v", "avc1", "-movflags", "+faststart"]
+            # Matroska keeps the same broadly supported H.264/AAC streams.
+            cmd += ["-f", muxer, str(record)]
+        elif url:
+            # Flush FLV/RTMP packets promptly instead of accumulating muxer delay.
+            cmd += ["-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0",
+                    "-f", "flv", url]
+    return cmd + ["-map", "[pv]", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+
+
+class CameraWindow:
+    def __init__(self, app, c, settings_file):
+        self.app, self.btn, self.c, self.file = app, app.btn, c, Path(settings_file)
+        self.modes = {"Auto": []}
+        try:
+            saved = json.loads(self.file.read_text(encoding="utf-8"))
+        except Exception:
+            saved = {}
+        if "soundver" not in saved:                  # older settings had desktop audio forced off
+            saved.pop("speaker", None)
+        self.proc = self.frame = self.screen = None
+        self.starting = False
+        self.caption, self.songs, self.lines, self.line = "", {}, [], -1
+        self.source = (None, False)                 # (display sent to Facebook, small in the corner)
+        self.mode, self.key, self.since = "", "", 0
+        self.errors = collections.deque(maxlen=6)
+        w = self.win = tk.Toplevel(app.root)
+        w.title("Camera & Live")
+        w.configure(bg=c["BG"])
+        w.geometry("1100x700")
+        try:
+            w.state("zoomed")                      # fill the screen
+        except tk.TclError:
+            w.attributes("-zoomed", True)
+        w.bind("<F11>", lambda e: w.attributes("-fullscreen", not w.attributes("-fullscreen")))
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        self.v = {k: (tk.BooleanVar if k == "keep" else tk.StringVar)(w, value=saved.get(k, d))
+                  for k, d in DEFAULTS.items()}
+        self.cam, self.mic, self.stream_key = self.v["cam"], self.v["mic"], tk.StringVar(w)
+        self.server = tk.StringVar(w, value=FB_SERVER)
+
+        bar = tk.Frame(w, bg=c["CARD"], padx=10, pady=4)     # timers and internet speed
+        bar.pack(side="bottom", fill="x")
+        def indicator(text):
+            label = tk.Label(bar, text=text, bg=c["CARD"], fg=c["MUTED"], font=("Segoe UI", 11), padx=12)
+            label.pack(side="right")
+            return label
+        self.net_label = indicator("↑ -- Mbps   ↓ -- Mbps")
+        self.rec_label = indicator("● REC 00:00:00")
+        self.live_label = indicator("◉ LIVE 00:00:00")
+        self.seen, self.retries, self.note = set(), 0, ""
+        self.recording = self.living = False
+        self.speed = None
+        self.watching = True
+        threading.Thread(target=self.watch_network, daemon=True).start()
+
+        self.status = tk.Label(w, bg=c["BG"], fg=c["FG"], anchor="w", justify="left", wraplength=1000)
+        self.status.pack(side="bottom", fill="x", padx=10, pady=4)
+        def paned(parent, orient):
+            return tk.PanedWindow(parent, orient=orient, bg=c["BG"], bd=0, sashwidth=8, sashrelief="flat",
+                                  sashcursor="sb_v_double_arrow" if orient == "vertical" else "sb_h_double_arrow")
+        rows = paned(w, "vertical")                # drag the bars to resize the panels
+        rows.pack(fill="both", expand=True, padx=6, pady=6)
+        stage = tk.Frame(rows, bg="black")
+        docks = paned(rows, "horizontal")
+        rows.add(stage, minsize=160, stretch="always")
+        rows.add(docks, minsize=230, height=370, stretch="never")
+        stage.pack_propagate(False)
+        self.view = tk.Label(stage, bg="black", fg="white", text="Opening the camera…")
+        self.view.pack(expand=True, fill="both")
+        self.view.bind("<Configure>", self._schedule_preview_resize, add="+")
+        self._preview_resizing = False
+        self._preview_resize_job = None
+        self._latest_picture = None
+        self._last_view_size = None
+        self._last_screen_size = None
+        self._last_screen_source_size = None
+
+        def dock(title, width, expand=False):
+            f = tk.Frame(docks, bg=c["CARD"])
+            docks.add(f, width=width, minsize=200, stretch="always" if expand else "never")
+            tk.Label(f, text=title, bg=c["PANEL"], fg=c["FG"], anchor="w", padx=8, pady=4).pack(fill="x")
+            body = tk.Frame(f, bg=c["CARD"], padx=8, pady=6)
+            body.pack(fill="both", expand=True)
+            return body
+
+        mixer = dock("Audio Mixer", 300)
+        mixer.rowconfigure(0, weight=1)
+        self.mixer, self.strips = Mixer(), {}
+        for col, (kind, title) in enumerate((("spk", "Desktop Audio"), ("mic", "Mic/Aux"))):
+            self.add_strip(mixer, col, kind, title)
+
+        src = dock("Sources", 500, expand=True)
+        src.columnconfigure(1, weight=1)
+        entry = dict(bg=c["INPUT"], fg=c["FG"], insertbackground=c["FG"], relief="flat")
+        self.boxes = {}
+        def dismiss_combo_popup(event=None):
+            # ttk.Combobox uses a separate native popdown window. Escape closes it
+            # reliably when this Camera & Live window loses focus or is hidden.
+            for combo in self.boxes.values():
+                try:
+                    combo.event_generate("<Escape>")
+                except tk.TclError:
+                    pass
+        for row, (text, key) in enumerate((("Camera", "cam"), ("Microphone", "mic"),
+                                           ("Desktop audio", "speaker"), ("Live display", "source"),
+                                           ("Display layout", "layout"), ("Show live on", "out"))):
+            box = ttk.Combobox(src, textvariable=self.v[key], state="readonly")
+            box.bind("<<ComboboxSelected>>", lambda e, k=key: self.changed(k))
+            self.boxes[key] = box
+            self.row(src, row, text, box)
+        # Only close native dropdown popups when the Camera & Live window is
+        # actually unmapped. Do not close on FocusOut: ttk's own popdown can
+        # trigger FocusOut while opening, which causes the open/close flicker.
+        self.win.bind("<Unmap>", dismiss_combo_popup, add="+")
+        self.boxes["source"].configure(postcommand=self.list_displays)
+        self.boxes["layout"].configure(values=[FULL, CORNER])
+        self.row(src, 6, "Server URL", tk.Entry(src, textvariable=self.server, **entry))
+        self.row(src, 7, "Stream key", tk.Entry(src, textvariable=self.stream_key, show="•", **entry))
+
+        self.build_lyrics(dock("Lyrics", 330))
+
+        ctl = dock("Controls", 280)
+        ctl.columnconfigure((0, 1), weight=1, uniform="ctl")
+        for row, col, span, text, cmd, primary in (
+                (0, 0, 2, "Go live on Facebook", lambda: self.start("live"), True),
+                (1, 0, 1, "● Record", lambda: self.start("record"), False),
+                (1, 1, 1, "■ Stop", self.stop_to_preview, False),
+                (2, 0, 1, "Settings", self.settings, False),
+                (2, 1, 1, "Recordings", self.show_recordings, False),
+                (3, 0, 2, "Refresh devices", self.reload, False)):
+            button = self.btn(ctl, text, cmd, primary=primary, small=True)
+            button.grid(row=row, column=col, columnspan=span, sticky="ew", padx=2, pady=3)
+            if row == 1:
+                setattr(self, "record_button" if col == 0 else "stop_button", button)
+        tk.Checkbutton(ctl, text="Record while live", variable=self.v["keep"], bg=c["CARD"], fg=c["FG"],
+                       selectcolor=c["INPUT"], activebackground=c["CARD"], activeforeground=c["FG"]
+                       ).grid(row=4, column=0, columnspan=2, sticky="w")
+        atexit.register(self.stop)
+        self.win.after(33, self.tick)              # meters keep running even if a device fails
+        self.reload()
+
+    def build_lyrics(self, body):
+        self.song = tk.StringVar(self.win)
+        self.song_box = ttk.Combobox(body, textvariable=self.song, state="readonly", postcommand=self.list_songs)
+        self.song_box.pack(fill="x")
+        self.song_box.bind("<<ComboboxSelected>>", lambda e: self.load_song())
+        buttons = tk.Frame(body, bg=self.c["CARD"])
+        buttons.pack(side="bottom", fill="x")
+        for col, (text, cmd) in enumerate((("◀ Previous", lambda: self.show_line(self.line - 1)),
+                                           ("Next ▶", lambda: self.show_line(self.line + 1)),
+                                           ("Hide", self.hide_line))):
+            buttons.columnconfigure(col, weight=1, uniform="lyric")
+            self.btn(buttons, text, cmd, primary=col == 1, small=True).grid(row=0, column=col, sticky="ew", padx=2)
+        # Explicit high-contrast colors: ttk/theme palettes can resolve FG to black
+        # on a dark panel, making saved lyric lines appear invisible.
+        self.line_list = tk.Listbox(body, bg="#151922", fg="#F5F7FF", relief="flat", highlightthickness=1,
+                                    highlightbackground="#343B49", highlightcolor="#557BEA",
+                                    selectbackground="#476bd7", selectforeground="#FFFFFF", activestyle="none",
+                                    exportselection=False, font=("Segoe UI", 10), height=5)
+        self.line_list.pack(fill="both", expand=True, pady=6)
+        self.line_list.bind("<ButtonRelease-1>",
+                            lambda e: self.show_line(self.line_list.nearest(e.y)))
+        for key, step in (("<Right>", 1), ("<Next>", 1), ("<Left>", -1), ("<Prior>", -1)):
+            self.win.bind(key, lambda e, s=step: self.key_step(e, s))       # arrows or a presenter clicker
+        self.list_songs()
+
+    def list_songs(self):
+        # Refresh from the main Saved Lyrics library every time the dropdown opens.
+        # Camera & Live can be opened before/after the lyrics manager, so do not
+        # rely only on the initial list created when this window was constructed.
+        self.songs = {}
+        for number, song in enumerate(getattr(self.app, "lyrics_songs", []) or [], 1):
+            if not isinstance(song, dict):
+                continue
+            title = str(song.get("title") or f"Song {number}")
+            key = title if title not in self.songs else f"{title} ({number})"
+            self.songs[key] = song
+        values = list(self.songs)
+        self.song_box.configure(values=values)
+        # Make the first saved song visible immediately instead of leaving the
+        # lyrics panel blank until the user happens to re-select a dropdown item.
+        if values and self.song.get() not in self.songs:
+            self.song.set(values[0])
+            self.load_song()
+        elif not values:
+            self.song.set("")
+            self.lines = []
+            self.line_list.delete(0, "end")
+            self.line_list.insert("end", "No saved lyrics found.")
+            self.line_list.itemconfigure(0, foreground="#F5F7FF", background="#252B36")
+
+    def load_song(self):
+        song = self.songs.get(self.song.get(), {})
+        text = song.get("lyrics", song.get("text", song.get("content", ""))) if isinstance(song, dict) else ""
+        text = str(text or "").replace("\\r\\n", "\\n").replace("\\r", "\\n")
+        self.lines = [line.strip() for line in text.splitlines() if line.strip()]
+        self.line_list.delete(0, "end")
+        if self.lines:
+            self.line_list.insert("end", *self.lines)
+            # Explicitly apply foreground/background to every row as well as
+            # the Listbox defaults, avoiding theme/state color inheritance.
+            for index in range(len(self.lines)):
+                self.line_list.itemconfigure(index, foreground="#F5F7FF", background="#151922")
+        else:
+            self.line_list.insert("end", "This saved song has no lyric text.")
+            self.line_list.itemconfigure(0, foreground="#F5F7FF", background="#252B36")
+        self.line, self.caption = -1, ""
+        self.win.focus_set()
+
+    def show_line(self, number):
+        if not self.lines:
+            return
+        self.line = max(0, min(number, len(self.lines) - 1))
+        self.caption = self.lines[self.line]
+        self.line_list.selection_clear(0, "end")
+        self.line_list.selection_set(self.line)
+        self.line_list.see(self.line)
+
+    def hide_line(self):
+        self.caption = ""                            # the place in the song is kept
+        self.line_list.selection_clear(0, "end")
+
+    def key_step(self, event, step):
+        if event.widget.winfo_class() not in ("Entry", "TCombobox"):
+            self.show_line(self.line + step)
+
+    def row(self, parent, row, text, field):
+        tk.Label(parent, text=text, bg=self.c["CARD"], fg=self.c["FG"]).grid(row=row, column=0, sticky="w")
+        field.grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=2)
+
+    def add_strip(self, parent, col, kind, title):
+        c = self.c
+        parent.columnconfigure(col, weight=1, uniform="strip")
+        f = tk.Frame(parent, bg=c["CARD"], highlightthickness=1, highlightbackground=c["BTN"])
+        f.grid(row=0, column=col, sticky="nsew")
+        tk.Label(f, text="Global", bg="#1c357a", fg="white", font=("Segoe UI", 8)).pack(fill="x")
+        tk.Label(f, text=title, bg=c["CARD"], fg=c["FG"]).pack()
+        readout = tk.Label(f, bg=c["CARD"], fg=c["MUTED"])
+        readout.pack()
+        button = tk.Button(f, bg=c["CARD"], fg=c["FG"], activebackground=c["BTN"], relief="flat", bd=0,
+                           cursor="hand2", font=("Segoe UI", 13), command=lambda: self.mute(kind))
+        button.pack(side="bottom", pady=2)
+        area = tk.Canvas(f, width=100, height=120, bg=c["CARD"], highlightthickness=0, cursor="hand2")
+        area.pack(fill="both", expand=True)
+        for event in ("<Button-1>", "<B1-Motion>"):
+            area.bind(event, lambda e, k=kind: self.drag(k, e.y))
+        area.bind("<Configure>", lambda e, k=kind: self.draw_strip(k))
+        self.strips[kind] = [float(self.v[kind + "db"].get()), readout, area, button]
+
+    def draw_strip(self, kind):
+        db, _readout, area, _button = self.strips[kind]
+        h = area.winfo_height()
+        top, bottom = 10, max(40, h - 10)
+        y = lambda value, high=0: bottom - (value + 60) * (bottom - top) / (60 + high)
+        area.delete("all")
+        knob = y(db, 6)                                    # the fader goes up to +6 dB
+        area.create_line(18, top, 18, bottom, fill="#15161a", width=5)
+        area.create_line(18, knob, 18, bottom, fill="#476bd7", width=5)
+        area.create_rectangle(11, knob - 10, 25, knob + 10, fill="white", outline="#9aa0ac")
+        ch = self.mixer.channels.get(kind)
+        levels = ch.levels if ch else [-60, -60]
+        for x, level in zip((38, 49), levels):             # left and right
+            for low, high, dim, lit in ((-60, -20, "#1d5c25", "#3fd14f"), (-20, -9, "#6b5214", "#f2c230"),
+                                        (-9, 0, "#6e1620", "#ff4052")):
+                area.create_rectangle(x, y(high), x + 9, y(low), fill=dim, width=0)
+                if level > low:
+                    area.create_rectangle(x, y(min(level, high)), x + 9, y(low), fill=lit, width=0)
+        for mark in range(0, -61, -6):
+            if mark % 12 == 0 or bottom - top > 150:
+                area.create_line(61, y(mark), 65, y(mark), fill=self.c["MUTED"])
+                area.create_text(68, y(mark), text=str(mark), anchor="w", fill=self.c["MUTED"], font=("Segoe UI", 7))
+
+    def drag(self, kind, pos):
+        h = max(40, self.strips[kind][2].winfo_height() - 10)
+        value = (h - pos) * 66 / (h - 10) - 60
+        self.strips[kind][0] = max(-60.0, min(6.0, value))
+        self.set_gain(kind)
+
+    def mute(self, kind):
+        self.v[kind + "mute"].set("" if self.v[kind + "mute"].get() else "1")
+        self.set_gain(kind)
+
+    def set_gain(self, kind):
+        value, readout, _area, button = self.strips[kind]
+        muted = bool(self.v[kind + "mute"].get())
+        self.v[kind + "db"].set(str(round(value)))
+        readout.config(text="-inf dB" if value <= -60 else f"{value:.1f} dB")
+        button.config(text="🔇" if muted else "🔊", fg="#ff6b6b" if muted else self.c["FG"])
+        if kind in self.mixer.channels:
+            self.mixer.channels[kind].gain = 0.0 if muted or value <= -60 else 10 ** (value / 20)
+        self.draw_strip(kind)
+
+    def open_channel(self, kind):
+        old = self.mixer.channels.get(kind)
+        if old:
+            old.close()
+        name = self.v["mic" if kind == "mic" else "speaker"].get()
+        name = "" if name in (NO_MIC, NO_SOUND) else name
+        if name == SOUND_ON:
+            name = self.outs[0] if self.outs else ""
+        self.mixer.channels[kind] = Channel(name, kind == "spk", self.errors)
+        self.set_gain(kind)
+
+    def monitors(self):
+        return {self.app.display_name(m) + (" (test)" if m.virtual else ""): m for m in self.app.mons}
+
+    def list_displays(self):
+        """Fill the display lists again, so screens added by Test mode show up."""
+        screens = self.monitors()
+        self.boxes["source"].configure(values=[CAMERA_ONLY, *screens])
+        self.boxes["out"].configure(values=[NO_DISPLAY, *(n for n, m in screens.items() if not m.virtual)])
+        self.pick_source()
+
+    def pick_source(self):
+        self.source = (self.monitors().get(self.v["source"].get()), self.v["layout"].get() == CORNER)
+
+    def feed_display(self, server, proc, width, height):
+        """Capture the selected display at 30 FPS; FFmpeg composes the final output at 60 FPS."""
+        try:
+            sock = server.accept()[0]
+        except OSError:
+            return
+        finally:
+            server.close()
+        sct = None
+        frame_interval = 1.0 / 30.0
+        due = time.monotonic()
+        # Reuse the raw-video frame buffer. Allocating a full RGBA canvas and
+        # converting BGRA -> RGB -> RGBA on every capture added avoidable work.
+        canvas = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+        with sock:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if now < due:
+                    time.sleep(due - now)
+                m, small = self.source
+                canvas.paste((0, 0, 0, 0 if small or not m else 255), (0, 0, width, height))
+                try:
+                    if m:
+                        if m.virtual:
+                            picture = self.app.test_frame(m)
+                        else:
+                            if not sct:
+                                import mss
+                                sct = (getattr(mss, "MSS", None) or mss.mss)()
+                            shot = sct.grab({"left": m.left, "top": m.top, "width": m.w, "height": m.h})
+                            # Keep the screenshot in RGBA directly; FFmpeg consumes RGBA.
+                            picture = Image.frombytes("RGBA", shot.size, shot.bgra, "raw", "BGRA")
+                        if small:
+                            box = (width * 2 // 5, height * 2 // 5)
+                            picture.thumbnail(box, Image.Resampling.BILINEAR)
+                            gap = width // 50
+                            canvas.paste(picture, (width - picture.width - gap, height - picture.height - gap))
+                        else:
+                            picture = ImageOps.fit(
+                                picture, (width, height),
+                                method=Image.Resampling.BILINEAR,
+                                centering=(0.5, 0.5)
+                            )
+                            canvas.paste(picture, (0, 0))
+                except Exception as e:
+                    self.errors.append(f"Display capture: {e}")
+                if self.caption:
+                    try:
+                        draw_caption(canvas, self.caption)
+                    except Exception as e:
+                        self.errors.append(f"Lyrics: {e}")
+                data = canvas.tobytes()
+                try:
+                    # Send the newest captured frame once. Do not burst duplicate frames
+                    # to catch up after a slow screen capture; that creates extra latency.
+                    sock.sendall(data)
+                    due = max(due + frame_interval, time.monotonic())
+                except OSError:
+                    return
+
+    def reload(self):
+        if self.proc and self.mode in ("record", "live"):
+            self.status.config(text="Press Stop first.")
+            return
+        self.stop()
+        problems = []
+        cams, mics, outs = [], [], []
+        try:
+            cams, mics = list_devices()
+        except Exception as e:
+            problems.append(f"Camera and microphone list failed: {e}")
+        try:
+            outs = speakers()
+        except Exception as e:
+            problems.append(f"Desktop audio unavailable: {e}")
+        try:
+            import numpy  # noqa: F401  (the mixer needs it)
+        except ImportError:
+            problems.append("No sound until you run: python -m pip install numpy")
+        screens = self.monitors()
+        before = self.cam.get()
+        new = [n for n in cams if self.seen and n not in self.seen]
+        self.seen = set(cams)
+        if new:
+            self.cam.set(new[0])                     # a camera that was just plugged in
+        spare = [n for n, m in screens.items() if (m.left, m.top) != (0, 0)]   # not the main screen
+        for key, names, fallback in (("cam", cams, cams[:1]), ("mic", [NO_MIC, *mics], mics[:1]),
+                                     ("speaker", [SOUND_ON, NO_SOUND, *outs], [SOUND_ON]),
+                                     ("source", [CAMERA_ONLY, *screens], [CAMERA_ONLY]),
+                                     ("layout", [FULL, CORNER], [FULL]),
+                                     ("out", [NO_DISPLAY, *(n for n, m in screens.items() if not m.virtual)], [])):
+            self.boxes[key].configure(values=names)
+            if self.v[key].get() not in names:
+                self.v[key].set(fallback[0] if fallback else (names[0] if names else ""))
+        if self.cam.get() != before:
+            self.modes = {"Auto": []}
+            self.v["mode"].set("Auto")
+            self.match_mic()
+        self.pick_source()
+        self.outs = outs                             # the default speaker is first
+        self.open_channel("spk")
+        self.open_channel("mic")
+        self.retries = 3
+        if cams:
+            self.start("preview")                    # the camera opens by itself
+        else:
+            self.view.config(image="", text="No camera found. Connect one, then press Refresh devices.")
+        if problems or not cams:
+            self.status.config(text="  |  ".join(problems) or "No camera found.")
+
+    def match_mic(self):
+        """Use the microphone built into the chosen camera, when it has one."""
+        cam = self.cam.get().lower()
+        found = next((m for m in self.boxes["mic"].cget("values") if cam and cam in m.lower()), None)
+        if found:
+            self.mic.set(found)
+        return found
+
+    def changed(self, key):
+        if key in ("source", "layout"):
+            self.pick_source()                       # changes at once, also while live
+        elif key in ("mic", "speaker"):
+            self.open_channel("mic" if key == "mic" else "spk")
+        elif key == "cam":
+            if self.mode in ("record", "live") and self.proc:
+                self.status.config(text="The new camera is used after you press Stop.")
+            else:
+                self.modes = {"Auto": []}
+                self.v["mode"].set("Auto")
+                if self.match_mic():
+                    self.open_channel("mic")
+                self.start("preview")
+        elif key == "out" and self.mode == "live" and self.proc:
+            self.open_screen()
+
+    def open_screen(self):
+        """Fill the chosen display with the live picture."""
+        self.close_screen()
+        m = self.monitors().get(self.v["out"].get())
+        if not m or m.virtual or self.v["out"].get() == self.v["source"].get():
+            return
+        t = self.screen = tk.Toplevel(self.win)
+        t.overrideredirect(True)
+        t.geometry(f"{m.w}x{m.h}+{m.left}+{m.top}")
+        t.attributes("-topmost", True)
+        t.configure(bg="black", cursor="none")
+        t.picture = tk.Label(t, bg="black", bd=0)
+        t.picture.pack(expand=True, fill="both")
+        t.size = (m.w, m.h)
+        t.bind("<Escape>", lambda e: self.close_screen())
+
+    def close_screen(self):
+        if self.screen:
+            self.screen.destroy()
+            self.screen = None
+
+    def save(self):
+        try:
+            self.file.parent.mkdir(parents=True, exist_ok=True)
+            self.file.write_text(json.dumps({k: v.get() for k, v in self.v.items()}), encoding="utf-8")
+        except OSError as e:
+            self.status.config(text=f"Could not save camera settings: {e}")
+
+    def show_recordings(self):
+        try:
+            FOLDER.mkdir(parents=True, exist_ok=True)
+            os.startfile(FOLDER)
+        except Exception as e:
+            self.status.config(text=f"Recordings are in {FOLDER} ({e})")
+
+    def settings(self):
+        if self.proc and self.mode in ("record", "live"):
+            self.status.config(text="Press Stop before changing settings.")
+            return
+        try:
+            self.modes = camera_modes(self.cam.get())
+        except Exception as e:
+            self.status.config(text=f"Could not read the camera modes: {e}")
+        d = tk.Toplevel(self.win)
+        d.title("Video and audio settings")
+        d.configure(bg=self.c["BG"], padx=12, pady=10)
+        d.transient(self.win)
+        d.grab_set()
+        # Keep the codec variable alive for the lifetime of this settings dialog.
+        self.audio_codec_var = tk.StringVar(d, value="AAC")
+        rows = (("Recommended configuration", "profile", list(FB_PROFILES)),
+                ("Camera mode", "mode", list(self.modes)), ("Output resolution", "size", list(SIZES)),
+                ("Ratio Configuration", "ratio", list(RATIOS)),
+                ("Camera capture FPS", "fps", ["24", "30", "50", "60"]),
+                ("Live / recording output FPS", "stream_fps", ["24", "30", "50", "60"]),
+                ("Video bitrate (kbps)", "vbitrate", ["1500", "2000", "2500", "3000", "3500", "4000", "4500", "5000", "5500", "6000", "8000", "9000", "12000"]),
+                ("Encoder speed", "preset", ["ultrafast", "superfast", "veryfast", "faster"]),
+                ("Recording format", "recording_format", ["MP4", "MKV", "MOV"]),
+                ("Audio bitrate (kbps)", "abitrate", ["96", "128", "160", "192", "256"]),
+                ("Audio codec", "audio_codec", ["AAC"]),
+                ("Sample rate (Hz)", "rate", ["44100", "48000"]), ("Channels", "channels", ["Stereo", "Mono"]))
+        for row, (label_text, key, values) in enumerate(rows):
+            tk.Label(d, text=label_text, bg=self.c["BG"], fg=self.c["FG"]).grid(row=row, column=0, sticky="w", pady=2)
+            widget = ttk.Combobox(d, textvariable=self.audio_codec_var if key == "audio_codec" else self.v[key],
+                                  values=values, state="readonly", width=34)
+            widget.grid(row=row, column=1, padx=(10, 0))
+            if key == "audio_codec":
+                widget.set("AAC")
+                # Explicitly set readable colors for the dark ttk theme.
+                try:
+                    style = ttk.Style(d)
+                    style.configure("AudioCodec.TCombobox",
+                                    foreground="#F5F7FF",
+                                    fieldbackground="#252932",
+                                    background="#343A46")
+                    style.map("AudioCodec.TCombobox",
+                              foreground=[("readonly", "#F5F7FF")],
+                              fieldbackground=[("readonly", "#252932")])
+                    widget.configure(style="AudioCodec.TCombobox")
+                except tk.TclError:
+                    pass
+            if key == "profile":
+                def apply_profile(_event=None):
+                    for setting, value in FB_PROFILES.get(self.v["profile"].get(), {}).items():
+                        self.v[setting].set(value)
+                widget.bind("<<ComboboxSelected>>", apply_profile)
+
+        note = ("Facebook profiles use H.264 video, AAC audio, CBR-style bitrate limits, "
+                "and a 2-second keyframe interval. MP4 is recommended for everyday recordings.")
+        tk.Label(d, text=note, bg=self.c["BG"], fg=self.c["MUTED"], wraplength=430,
+                 justify="left").grid(row=len(rows), column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        def done():
+            self.save()
+            d.destroy()
+            if self.proc:
+                self.start("preview")
+        self.btn(d, "Save", done, primary=True, small=True).grid(row=len(rows) + 1, column=1, sticky="e", pady=(10, 0))
+
+    def start(self, mode):
+        if self.starting:
+            return
+        # Release the preview camera off the Tk thread before opening the encoder.
+        if self.proc and self.mode == "preview":
+            self.starting = True
+            self.status.config(text="Starting…")
+            self._stop_process_async(lambda: self._resume_start(mode))
+            return
+        if self.proc and self.mode in ("record", "live"):
+            self.status.config(text="Press Stop first.")
+            return
+        if not self.cam.get():
+            self.status.config(text="Choose a camera first.")
+            return
+        cfg = {k: v.get() for k, v in self.v.items()}
+        output_width, output_height = output_dimensions(cfg)
+        if mode == "live" and max(output_width, output_height) > 1920:
+            self.status.config(text="Facebook live output is limited to 1920 pixels on the long edge. Lower the resolution in Settings.")
+            return
+        if cfg["mode"] != "Auto" and cfg["mode"] not in self.modes:
+            try:
+                self.modes = camera_modes(cfg["cam"])
+            except Exception:
+                pass
+        record = url = None
+        self.key = self.stream_key.get().strip()
+        if mode == "live":
+            if not self.key:
+                self.status.config(text="Paste the stream key from Facebook Live Producer.")
+                return
+            if not messagebox.askyesno("Go live", "Start sending camera and sound to Facebook?", parent=self.win):
+                return
+            url = self.server.get().strip().rstrip("/") + "/" + self.key
+        self.stop()
+        saved = ""
+        try:
+            if mode == "record" or (mode == "live" and self.v["keep"].get()):
+                folder = FOLDER
+                folder.mkdir(parents=True, exist_ok=True)
+                _, _, extension = recording_format(cfg)
+                record = folder / (time.strftime("%Y-%m-%d_%H-%M-%S") + extension)
+                saved = f"\nSaving to {record}"
+            source = ["-f", "dshow", "-rtbufsize", "256M", *self.modes.get(cfg["mode"], []), "-i", "video=" + cfg["cam"]]
+            self.errors.clear()
+            port = None
+            if mode != "preview":
+                server = socket.create_server(("127.0.0.1", 0))
+                server.settimeout(20)
+                port = server.getsockname()[1]
+                threading.Thread(target=self.mixer.accept, args=(server,), daemon=True).start()
+            screen_server = socket.create_server(("127.0.0.1", 0))
+            screen_server.settimeout(20)
+            self.pick_source()
+            self.save()
+            self.preview_size = preview_dimensions(output_width, output_height)
+            self.proc = subprocess.Popen(build_command(source, cfg, record, url, port,
+                                                       screen_server.getsockname()[1]), stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+        except Exception as e:
+            self.status.config(text=f"Could not start: {e}")
+            return
+        self.mode, self.since = mode, time.monotonic()
+        threading.Thread(target=self.feed_display, args=(screen_server, self.proc, output_width, output_height),
+                         daemon=True).start()
+        self.recording, self.living = bool(record), mode == "live"
+        if mode != "preview":
+            self.paint(self.stop_button, "■ Stop", self.c["BTN"])
+            self.rec_label.config(text="● REC 00:00:00")
+            self.live_label.config(text="◉ LIVE 00:00:00")
+        threading.Thread(target=self.read_video, args=(self.proc,), daemon=True).start()
+        threading.Thread(target=self.read_errors, args=(self.proc,), daemon=True).start()
+        if mode == "live":
+            self.open_screen()
+        self.note = saved
+        self.status.config(text="Camera ready." if mode == "preview" else saved.strip())
+
+    def _resume_start(self, mode):
+        self.starting = False
+        if self.win.winfo_exists():
+            self.start(mode)
+
+    def read_video(self, proc):
+        while True:
+            frame_width, frame_height = getattr(self, "preview_size", (PW, PH))
+            frame_bytes = frame_width * frame_height * 3
+            data = proc.stdout.read(frame_bytes)
+            if len(data) < frame_bytes:
+                return
+            self.frame = data
+
+    def read_errors(self, proc):
+        for line in proc.stderr:
+            text = line.decode("utf-8", "replace").strip()
+            if self.key:
+                text = text.replace(self.key, "<stream key>")   # never show the key
+            self.errors.append(text)
+
+    def _schedule_preview_resize(self, _event=None):
+        """Debounce costly PhotoImage resampling while the user drags a window edge."""
+        self._preview_resizing = True
+        job = getattr(self, "_preview_resize_job", None)
+        if job:
+            try:
+                self.win.after_cancel(job)
+            except tk.TclError:
+                pass
+        self._preview_resize_job = self.win.after(140, self._finish_preview_resize)
+
+    def _finish_preview_resize(self):
+        self._preview_resize_job = None
+        self._preview_resizing = False
+        self._render_latest_frame()
+
+    def _render_latest_frame(self):
+        picture = getattr(self, "_latest_picture", None)
+        if picture is None or not self.win.winfo_exists():
+            return
+        vw, vh = max(2, self.view.winfo_width()), max(2, self.view.winfo_height())
+        fitted = ImageOps.contain(picture, (vw, vh), method=Image.Resampling.BILINEAR)
+        self.photo = ImageTk.PhotoImage(fitted, master=self.win)
+        self.view.config(image=self.photo, text="")
+        if self.screen:
+            sw, sh = self.screen.size
+            fitted = ImageOps.contain(picture, (sw, sh), method=Image.Resampling.BILINEAR)
+            screen_frame = Image.new("RGB", (sw, sh), "black")
+            screen_frame.paste(fitted, ((sw - fitted.width) // 2, (sh - fitted.height) // 2))
+            self.screen_photo = ImageTk.PhotoImage(screen_frame, master=self.win)
+            self.screen.picture.config(image=self.screen_photo)
+
+    def tick(self):
+        if not self.win.winfo_exists():
+            return
+        if self.frame:
+            frame_width, frame_height = getattr(self, "preview_size", (PW, PH))
+            try:
+                self._latest_picture = Image.frombytes("RGB", (frame_width, frame_height), self.frame)
+            except Exception:
+                self._latest_picture = None
+            self.frame = None
+            if not getattr(self, "_preview_resizing", False):
+                # Only render when the frame is new; resizing itself is debounced.
+                self._render_latest_frame()
+        for kind in self.strips:
+            self.draw_strip(kind)
+            ch = self.mixer.channels.get(kind)
+            if ch:
+                ch.levels = [max(-60, v - 2) for v in ch.levels]
+        if self.errors and self.proc:
+            latest = self.errors[-1]
+            if "capture failed" in latest.lower() or "microphone stopped" in latest.lower():
+                self.status.config(text="Audio warning: " + latest[:180])
+        self.show_progress()
+        if self.proc and self.proc.poll() is not None:
+            self.proc = None
+            self.mixer.sink = None
+            self.close_screen()
+            self.view.config(image="", text="Camera stopped")
+            self.status.config(text="The camera or stream stopped: " + " ".join(list(self.errors)[-3:]))
+            if self.mode == "preview" and self.retries:
+                self.retries -= 1
+                self.win.after(1500, lambda: self.proc or self.start("preview"))
+        self.win.after(33, self.tick)
+
+    def paint(self, button, text, color):
+        """Change a button's label and colour, and keep the colour when the mouse moves over it."""
+        fg = "white" if color != self.c["BTN"] else self.c["FG"]
+        button.config(text=text, bg=color, fg=fg, activebackground=color, activeforeground=fg)
+        button.bind("<Enter>", lambda e: button.config(bg=color))
+        button.bind("<Leave>", lambda e: button.config(bg=color))
+
+    def show_progress(self):
+        running = bool(self.proc) and self.mode != "preview" and self.proc.poll() is None
+        now = time.monotonic()
+        for on, label, name, color in ((self.recording, self.rec_label, "● REC", "#ff4052"),
+                                       (self.living, self.live_label, "◉ LIVE", "#3fd14f")):
+            if running and on:
+                label.config(text=f"{name} {clock(now - self.since)}", fg=color)
+            else:
+                label.config(fg=self.c["MUTED"])     # the last time stays visible
+        red = running and self.recording
+        if red != (self.record_button.cget("bg") == "#d32f2f"):
+            self.paint(self.record_button, "● Recording" if red else "● Record",
+                       "#d32f2f" if red else self.c["BTN"])
+        if self.speed:
+            self.net_label.config(text="↑ {1:.1f} Mbps   ↓ {0:.1f} Mbps".format(*self.speed))
+
+    def watch_network(self):
+        last = None
+        while True:
+            try:
+                now, data = time.monotonic(), net_bytes()
+                if last and all(a >= b for a, b in zip(data, last[1])):
+                    self.speed = [(a - b) * 8 / 1e6 / (now - last[0]) for a, b in zip(data, last[1])]
+                last = now, data
+            except Exception:
+                return                               # no counters: the label stays "--"
+            time.sleep(2)
+            if not getattr(self, "watching", True):
+                return
+
+    def stop(self):
+        proc, self.proc = self.proc, None
+        self.mixer.sink = None
+        if proc:
+            try:
+                proc.stdin.write(b"q")          # lets FFmpeg finish the recording properly
+                proc.stdin.close()
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        try:
+            self.close_screen()
+        except tk.TclError:
+            pass
+
+    def _stop_process_async(self, callback=None):
+        """Finalize FFmpeg in a worker; never wait on it from the UI thread."""
+        proc, self.proc = self.proc, None
+        self.mixer.sink = None
+        if not proc:
+            if callback:
+                self.win.after(0, callback)
+            return
+
+        def finish():
+            try:
+                if proc.stdin:
+                    proc.stdin.write(b"q")
+                    proc.stdin.close()
+                proc.wait(timeout=20)  # MP4 needs time to write its final index.
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            if callback:
+                try:
+                    self.win.after(0, callback)
+                except tk.TclError:
+                    pass
+
+        threading.Thread(target=finish, daemon=True).start()
+
+    def stop_to_preview(self):
+        busy = bool(self.proc) and self.mode in ("record", "live")
+        recorded, note = self.recording, self.note
+        length = clock(time.monotonic() - self.since) if busy else ""
+        if busy:
+            self.paint(self.stop_button, "Saving…" if self.recording else "Stopping…", "#d32f2f")
+            self.status.config(text="Finalizing recording…" if recorded else "Stopping live stream…")
+
+        def resume_preview():
+            if not self.win.winfo_exists():
+                return
+            self.close_screen()
+            self.start("preview")
+            if busy:
+                self.paint(self.stop_button, "■ Stopped", "#476bd7")
+                self.win.after(3000, lambda: self.win.winfo_exists() and
+                               self.paint(self.stop_button, "■ Stop", self.c["BTN"]))
+                done = f"Saved after {length}.{note}".replace("Saving to", "File:") if recorded \
+                    else f"Live stream ended after {length}."
+                self.status.config(text=done)
+
+        self._stop_process_async(resume_preview)
+
+    def close(self):
+        if self.proc and self.mode in ("record", "live") and not messagebox.askyesno(
+                "Camera & Live", "Stop the recording or live stream?", parent=self.win):
+            return
+        self.stop()
+        self.save()
+        self.mixer.alive = self.watching = False
+        for ch in self.mixer.channels.values():
+            ch.close()
+        self.win.destroy()
+
+
+def open_window(app, colors, settings_file):
+    global _window
+    if _window and _window.win.winfo_exists():
+        _window.win.deiconify()
+        _window.win.lift()
+    else:
+        _window = CameraWindow(app, colors, settings_file)
