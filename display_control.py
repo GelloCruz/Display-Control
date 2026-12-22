@@ -4624,7 +4624,16 @@ class App:
                     **{key: int(value.get()) for key, value in anim_vars.items()},
                 )
                 chosen_bg = {k: self.lyrics_style[k] for k in SONG_BG_KEYS if k in self.lyrics_style}
-                if song is not None and target != "default":
+                if target == "all":
+                    own = [(x, x["bg"]) for x in self.lyrics_songs if "bg" in x]
+                    for x, _ in own:
+                        del x["bg"]
+                    if not self.save_lyrics():
+                        for x, value in own:
+                            x["bg"] = value
+                        return
+                    self._default_bg = chosen_bg
+                elif song is not None and target != "default":
                     previous = song.get("bg")
                     if target == "song":
                         song["bg"] = chosen_bg
@@ -4653,6 +4662,12 @@ class App:
             except Exception as exc:
                 messagebox.showerror("Background settings", f"Could not apply settings: {exc}", parent=win)
 
+        def apply_all():
+            if messagebox.askyesno("Apply to all songs", "Use this background and these effects for ALL songs?\n\n"
+                                   "Songs lose their own backgrounds.", parent=win):
+                apply("all")
+
+        self.btn(footer, "Apply to all songs", apply_all).pack(side="top", fill="x", padx=14, pady=(9, 0))
         self.btn(footer, "Cancel", win.destroy).pack(side="right", padx=(4, 14), pady=9)
         if song:
             self.btn(footer, "Apply to this song", lambda: apply("song"), primary=True).pack(side="right", padx=4, pady=9)

@@ -87,7 +87,7 @@ def apply_style(app, media_dir, data):
         raise ValueError("Close the Background & Effects window on the main PC first.")
     song = find_song(app, data["old"]) if data.get("old") else None
     target = data.get("target")
-    if target not in ("song", "default", "clear") or (target != "default" and song is None):
+    if target not in ("song", "default", "clear", "all") or (target in ("song", "clear") and song is None):
         raise ValueError("Unknown request.")
     options = app.lyrics_options()
     old_style, old_bg = json.loads(json.dumps(app.lyrics_style)), song.get("bg") if song else None
@@ -131,14 +131,17 @@ def apply_style(app, media_dir, data):
                 profile["direction"] = new["lyrics_direction"]
             style.setdefault(group, {})[new[f"lyrics_{way}_effect"]] = profile
 
-    if target != "default":          # the shared default background stays as it was
+    if target in ("song", "clear"):  # the shared default background stays as it was
         chosen = {k: style[k] for k in options["bg_keys"] if k in style}
         for key in options["bg_keys"]:
             if key in old_style:
                 style[key] = old_style[key]
             else:
                 style.pop(key, None)
-    if song is not None:
+    own = [(s, s["bg"]) for s in app.lyrics_songs if "bg" in s] if target == "all" else []
+    for other, _ in own:             # every song follows the new default
+        del other["bg"]
+    if song is not None and target != "all":
         if target == "song":
             song["bg"] = chosen
         else:
@@ -146,7 +149,7 @@ def apply_style(app, media_dir, data):
     app.lyrics_style.clear()
     app.lyrics_style.update(style)
     try:
-        if song is not None and not app.save_lyrics():
+        if (song is not None or own) and not app.save_lyrics():
             raise OSError("songs not saved")
         path = options["style_file"]
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -156,6 +159,8 @@ def apply_style(app, media_dir, data):
     except OSError:
         app.lyrics_style.clear()
         app.lyrics_style.update(old_style)
+        for other, bg in own:
+            other["bg"] = bg
         if song is not None:
             song.pop("bg", None)
             if old_bg is not None:
@@ -314,7 +319,9 @@ def library(app):
             pages = window.arg.get("pages") or [""]
             page = max(0, min(len(pages) - 1, window.lyrics_page))
             live[str(idx)] = {"title": window.arg.get("title", "Song"), "page": page,
-                              "total": len(pages), "text": pages[page]}
+                              "total": len(pages), "text": pages[page],
+                              "settle": sum(int((window.arg.get("style") or {}).get(k, d)) for k, (d, _, _)
+                                            in TIMING.items() if k != "font_size")}
     return {"folders": list(app.lyrics_folders), "live": live,
             "displays": [{"idx": m.idx, "name": app.display_name(m), "here": bool(here and here.idx == m.idx)}
                          for m in app.mons],
@@ -355,7 +362,7 @@ class RemoteAccess:
             except Exception as e:
                 result["error"] = e
             done.set()
-        self.app.root.after(100, self.pump)
+        self.app.root.after(15, self.pump)
 
     def on_tk_thread(self, func):
         result, done = {}, threading.Event()
@@ -373,6 +380,8 @@ class RemoteAccess:
 
         class Handler(BaseHTTPRequestHandler):
             timeout = 20
+            protocol_version = "HTTP/1.1"   # keep the connection open: no new handshake on every tap
+            disable_nagle_algorithm = True
 
             def log_message(self, *args):
                 pass                        # the installed app has no console to write to
@@ -393,17 +402,20 @@ class RemoteAccess:
                 if hmac.compare_digest(given, remote.config["key"].encode()):
                     return True
                 time.sleep(1)               # slows down guessing
+                self.close_connection = True   # a request body may be left unread
                 self.reply(401, {"error": "Wrong access key."})
                 return False
 
             def handle_request(self, work):
                 try:
                     if not allowed_client(self.client_address[0]):
+                        self.close_connection = True
                         return self.reply(403, {"error": "Connect through Tailscale."})
                     work()
                 except Conflict as e:
                     self.reply(409, {"error": str(e)})
                 except Exception as e:
+                    self.close_connection = True
                     self.reply(400, {"error": str(e)})
 
             def upload(self, url, size):
@@ -468,6 +480,7 @@ class RemoteAccess:
                     if url.path == "/api/upload":
                         return self.upload(url, size)
                     if self.path != "/api/change" or not 0 < size <= 1_000_000:
+                        self.close_connection = True
                         return self.reply(404, {"error": "Not found."})
                     if not self.authorised():
                         return
@@ -710,7 +723,7 @@ header select{width:auto;max-width:190px;padding:6px}
 <div id="look" class="overlay" hidden><div>
 <div class="bar"><b id="looktitle"></b><button id="lookx" aria-label="Close">✕</button></div>
 <div id="fields"></div><div id="looknote" style="color:#ffd400;padding:0 10px"></div>
-<div class="foot" style="flex-wrap:wrap"><button id="usedefault">Use default</button><button id="setdefault">Set as default</button>
+<div class="foot" style="flex-wrap:wrap"><button id="applyall" style="width:100%">Apply to all songs</button><button id="usedefault">Use default</button><button id="setdefault">Set as default</button>
 <button class="main" id="applysong">Apply to this song</button><button id="lookcancel">Cancel</button></div></div></div>
 <script>
 const $ = id => document.getElementById(id);
@@ -845,10 +858,18 @@ function drawPreview() {
 }
 function present() {
   const s = song();
-  if (s) change({op: "present", old: s, page: page, display: Number($("display").value)});
+  if (!s) return;
+  instant(pages(s)[page]);
+  change({op: "present", old: s, page: page, display: Number($("display").value)}).then(settle);
 }
 function step(delta) {
-  if (live()) return change({op: "step", delta: delta, display: Number($("display").value)});
+  if (live()) {
+    const s = song(), list = s && live().title === s.title ? pages(s) : [];
+    if (list.length) {
+      page = Math.max(0, Math.min(list.length - 1, page + delta)); drawList(); instant(list[page]);
+    }
+    return change({op: "step", delta: delta, display: Number($("display").value)}).then(settle);
+  }
   page += delta; drawPreview(); drawList();
 }
 function edit(s) {
@@ -919,21 +940,25 @@ $("search").oninput = drawList;
 $("connect").onclick = () => { key = $("key").value.trim().toLowerCase(); say(""); load(); };
 $("key").onkeydown = e => { if (e.key === "Enter") $("connect").click(); };
 $("logout").onclick = () => { sessionStorage.removeItem("key"); localStorage.removeItem("key"); location.reload(); };
+function instant(text) {
+  holdUntil = Infinity; $("picture").hidden = true; $("words").textContent = text;
+}
+function settle() { holdUntil = Date.now() + (live() ? live().settle : 0) + 150; }
 // while lyrics are live, show the real screen
-let fetching = false;
+let fetching = false, holdUntil = 0;
 async function picture() {
-  if (!connected || !live() || document.hidden || fetching) return;
+  if (!connected || !live() || document.hidden || fetching || Date.now() < holdUntil) return;
   fetching = true;
   try {
     const r = await fetch("/api/frame?display=" + $("display").value, {headers: {"X-Key": key}});
-    if (r.ok && live()) {
+    if (r.ok && live() && Date.now() >= holdUntil) {
       const old = $("picture").src;
       $("picture").src = URL.createObjectURL(await r.blob()); $("picture").hidden = false;
       if (old.startsWith("blob:")) URL.revokeObjectURL(old);
     }
   } catch (e) {} finally { fetching = false; }
 }
-setInterval(picture, 1000);
+setInterval(picture, 500);
 
 // ---- Background & Effects ----
 let look = null, lookSong = null;
@@ -975,7 +1000,7 @@ function fileChoice(key, label, accept) {
   const pick = el("input", "", ""); pick.type = "file"; pick.accept = accept;
   pick.onchange = async () => {
     const file = pick.files[0]; if (!file) return;
-    $("looknote").textContent = "Uploading " + file.name + "…"; $("applysong").disabled = $("setdefault").disabled = true;
+    $("looknote").textContent = "Uploading " + file.name + "…"; $("applysong").disabled = $("setdefault").disabled = $("applyall").disabled = true;
     try {
       const r = await fetch("/api/upload?kind=" + key + "&name=" + encodeURIComponent(file.name),
                             {method: "POST", headers: {"X-Key": key_()}, body: file});
@@ -983,7 +1008,7 @@ function fileChoice(key, label, accept) {
       if (!r.ok) throw new Error(j.error);
       item(j.name, j.name); s.value = j.name; $("looknote").textContent = "Uploaded. Now tap Apply or Set as default.";
     } catch (e) { $("looknote").textContent = "Upload failed: " + e.message; }
-    $("applysong").disabled = $("setdefault").disabled = false;
+    $("applysong").disabled = $("setdefault").disabled = $("applyall").disabled = false;
   };
   $("fields").append(pick);
 }
@@ -1043,6 +1068,9 @@ async function applyLook(target) {
   else $("looknote").textContent = $("message").textContent;
 }
 $("applysong").onclick = () => applyLook("song");
+$("applyall").onclick = () => {
+  if (confirm("Use this background and these effects for ALL songs? Songs lose their own backgrounds.")) applyLook("all");
+};
 $("setdefault").onclick = () => applyLook("default");
 $("usedefault").onclick = () => applyLook("clear");
 $("lookx").onclick = $("lookcancel").onclick = () => { $("look").hidden = true; };
