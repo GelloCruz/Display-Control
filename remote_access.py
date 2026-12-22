@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import queue
+import re
 import secrets
 import socket
 import threading
@@ -122,9 +123,59 @@ def apply_change(app, data):
         app.draw_lyrics_manager_preview()
 
 
+def slides(text):
+    return [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()] or [text]
+
+
+def control_screen(app, data):
+    """Present, step through or close lyrics on a screen of the main PC. Runs on the Tk thread."""
+    mon = next((m for m in app.mons if m.idx == data.get("display")), None)
+    if mon is None:
+        raise Conflict("That screen is no longer connected.")
+    window = app.windows.get(mon.idx)
+    showing = window is not None and window.mode == "lyrics"
+    if data["op"] == "close":
+        if showing:                                   # never closes a timer, video and so on
+            app.close_display(mon.idx)
+        return
+    if data["op"] == "step":
+        if showing:
+            app.lyrics_page = window.lyrics_page
+            app.lyrics_step(1 if data.get("delta", 0) > 0 else -1)
+        return
+    old = data.get("old") or {}
+    song = next((s for s in app.lyrics_songs
+                 if all(str(s.get(k) or "").strip() == str(old.get(k) or "").strip()
+                        for k in ("title", "lyrics", "folder"))), None)
+    if song is None:
+        raise Conflict("This song was changed on the main PC. The list has been reloaded.")
+    here = app.controller_monitor()
+    if here and here.idx == mon.idx:                  # checked here so no message box opens on the PC
+        raise ValueError("The control window is on that screen. Choose another screen.")
+    pages = slides(song.get("lyrics", ""))
+    page = max(0, min(len(pages) - 1, int(data.get("page") or 0)))
+    app.lyrics_target = mon
+    if not (showing and window.arg.get("song") is song and window.arg.get("pages") == pages):
+        app.show(mon, "lyrics", {"title": song.get("title", "Song"), "pages": pages, "song": song,
+                                 "style": app.style_for(song)})
+        window = app.windows.get(mon.idx)
+    app.lyrics_page = window.lyrics_page = page
+    window.draw_lyrics()
+
+
 def library(app):
     keys = ("title", "lyrics", "folder")
-    return {"folders": list(app.lyrics_folders),
+    here = app.controller_monitor()
+    live = {}
+    for idx, window in app.windows.items():
+        if window.mode == "lyrics":
+            pages = window.arg.get("pages") or [""]
+            page = max(0, min(len(pages) - 1, window.lyrics_page))
+            live[str(idx)] = {"title": window.arg.get("title", "Song"), "page": page,
+                              "total": len(pages), "text": pages[page]}
+    return {"folders": list(app.lyrics_folders), "live": live,
+            "displays": [{"idx": m.idx, "name": app.display_name(m), "here": bool(here and here.idx == m.idx)}
+                         for m in app.mons],
             "songs": [{k: str(s.get(k) or "") for k in keys} for s in app.lyrics_songs]}
 
 
@@ -234,7 +285,8 @@ class RemoteAccess:
                     data = json.loads(self.rfile.read(size))
 
                     def change():
-                        apply_change(remote.app, data)
+                        screen = data.get("op") in ("present", "step", "close")
+                        (control_screen if screen else apply_change)(remote.app, data)
                         return library(remote.app)
                     self.reply(200, remote.on_tk_thread(change))
                 self.handle_request(work)
@@ -366,45 +418,103 @@ ICON = base64.b64decode(
     "AABJRU5ErkJggg==")
 
 
-PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Display Remote">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
-<meta name="theme-color" content="#15161a">
+<meta name="theme-color" content="#14161a">
 <link rel="apple-touch-icon" href="/icon.png"><link rel="icon" href="/icon.png">
 <title>Display Remote</title>
 <style>
-body{margin:0 auto;max-width:760px;padding:16px;font:15px system-ui,sans-serif;background:#15161a;color:#f2f2f2}
-input,textarea,select{box-sizing:border-box;width:100%;padding:9px;margin:4px 0;background:#0b0d11;color:#f2f2f2;border:1px solid #333;font:inherit}
-button{padding:8px 14px;margin:3px 3px 3px 0;background:#2b313c;color:#f2f2f2;border:0;cursor:pointer;font:inherit}
-button.main{background:#ffd900;color:#171717;font-weight:600}
-h2{font-size:16px;margin:18px 0 4px}
-.song{display:flex;justify-content:space-between;align-items:center;background:#1d2027;padding:4px 10px;margin-top:2px}
-#message{color:#ffd900;min-height:20px}
-label input{width:auto;margin-right:8px}
-.song>span:first-child{min-width:0;overflow-wrap:anywhere}
-.song>span:last-child{white-space:nowrap}
-@media (max-width:600px){body{padding:10px;font-size:16px}button{min-height:44px}input,textarea,select{font-size:16px}h1{font-size:22px}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;font:15px "Segoe UI",system-ui,sans-serif;background:#14161a;color:#f1f2f4;padding:env(safe-area-inset-top) 0 0}
+input,textarea,select{width:100%;padding:10px;background:#0d0e11;color:#f1f2f4;border:0;font:16px inherit}
+button{min-height:44px;padding:8px 12px;background:#2b2f37;color:#f1f2f4;border:0;font:inherit;cursor:pointer}
+button.main{background:#ffd400;color:#14161a;font-weight:700}
+button:disabled{opacity:.45}
+.card{background:#1e2127;margin:8px;padding:10px}
+header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+h1{font-size:21px;margin:0}
+header label{display:flex;align-items:center;gap:6px;color:#9aa1ad;font-size:13px}
+header select{width:auto;max-width:190px;padding:6px}
+.label{font-weight:700;margin:0 0 6px}
+.muted{color:#9aa1ad}
+#message{color:#ffd400;margin:0 12px;min-height:18px;font-size:14px}
+#preview{aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;text-align:center;white-space:pre-wrap;overflow:hidden;padding:6%;
+ font-weight:700;font-size:clamp(17px,4.5vw,32px);text-shadow:2px 2px 0 #000;
+ background:radial-gradient(120% 55% at 25% 75%,#d64b3c 55%,transparent 56%),radial-gradient(120% 60% at 85% 60%,#7c2b27 55%,transparent 56%),linear-gradient(#10091f 5%,#3b1412 20% 80%,#10091f)}
+#status{font-size:13px;margin:6px 0}
+.controls{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+#list{margin-top:8px;background:#0d0e11;padding-bottom:8px}
+.folder{display:flex;align-items:center;background:#2b313c;margin-top:4px}
+.folder b{flex:1;padding:11px 8px;cursor:pointer;overflow-wrap:anywhere}
+.folder button{background:none;font-size:13px;padding:6px 9px}
+.red{color:#ff7b7b}
+.song{display:flex;justify-content:space-between;gap:8px;background:#191c22;padding:11px 9px;margin-top:2px;font-weight:700;cursor:pointer;overflow-wrap:anywhere}
+.song.on{background:#ffd400;color:#171717}
+.inside{margin-left:14px}
+.slide{margin:6px 8px;padding:10px;background:#171a20;border:1px solid #a92727;white-space:pre-wrap;cursor:pointer;font-size:14px}
+.slide.on{background:#252a33;border-color:#ffd400}
+#actions{position:sticky;bottom:0;display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;background:#1e2127;padding:8px 8px calc(8px + env(safe-area-inset-bottom))}
+.overlay{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}
+#dialog{background:#14161a;width:100%;max-width:800px;height:94%;display:flex;flex-direction:column;border:1px solid #343942}
+.bar{display:flex;justify-content:space-between;align-items:center;background:#f3f3f3;color:#111;padding:0 0 0 12px}
+.bar button{background:none;color:#111;font-size:20px;width:48px}
+.body{flex:1;display:flex;flex-direction:column;padding:10px;min-height:0;gap:6px}
+.tools{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:#1e2127;padding:6px}
+#lyrics{flex:1;min-height:90px;resize:none}
+#note{color:#ffd400;font-size:13px}
+.foot{display:flex;justify-content:flex-end;gap:8px;background:#1e2127;padding:9px}
+#login{max-width:420px;margin:40px auto}
+#login input[type=checkbox]{width:auto;margin-right:8px}
+@media (min-width:800px){
+ main{display:grid;grid-template-columns:340px 1fr;align-items:start}
+ #right{grid-column:2;grid-row:1;position:sticky;top:0}
+ #left{grid-column:1;grid-row:1}
+ #list{max-height:60vh;overflow:auto}
+ .controls{grid-template-columns:repeat(4,1fr)}
+}
 </style></head><body>
-<h1>Remote lyrics</h1>
-<div id="message"></div>
-<div id="login"><input id="key" type="password" placeholder="Access key from the main PC">
-<label><input id="remember" type="checkbox">Remember the key on this device (only if it is yours)</label><br>
+<div id="login" class="card"><h1>SAVED LYRICS</h1><p class="muted">Connect to your main PC.</p>
+<input id="key" type="password" placeholder="Access key">
+<p><label><input id="remember" type="checkbox">Remember the key on this device (only if it is yours)</label></p>
 <button class="main" id="connect">Connect</button></div>
+<div id="message"></div>
 <div id="app" hidden>
-<input id="search" placeholder="Find a song">
-<button class="main" id="add">+ New song</button><button id="folder">+ New folder</button>
-<button id="reload">Reload</button><button id="logout">Disconnect</button>
-<div id="editor" hidden><h2 id="heading"></h2><select id="where"></select><input id="title" placeholder="Song title">
-<textarea id="lyrics" rows="14" placeholder="Lyrics (leave an empty line between slides)"></textarea>
-<button class="main" id="save">Save song</button><button id="cancel">Cancel</button></div>
-<div id="list"></div></div>
+<header class="card"><h1>SAVED LYRICS</h1><label>Presenting to <select id="display"></select></label></header>
+<main>
+<section id="right" class="card"><div class="label muted">PRESENTATION PREVIEW</div>
+<div id="preview"></div><div id="status" class="muted"></div>
+<div class="controls"><button id="prev">◀ Previous</button><button class="main" id="next">Next ▶</button>
+<button class="main" id="present">Present song</button><button id="close" class="red">Close screen</button></div></section>
+<section id="left" class="card"><div class="label">Find a song</div><input id="search">
+<button id="folder" style="width:100%;margin-top:8px">＋ New Folder</button><div id="list"></div></section>
+</main>
+<div id="actions"><button id="add">＋ New</button><button id="edit">Edit</button><button id="remove">Delete</button></div>
+<p style="text-align:center"><button id="logout">Disconnect</button></p>
+</div>
+<div id="editor" class="overlay" hidden><div id="dialog">
+<div class="bar"><b id="heading"></b><button id="x" aria-label="Close">✕</button></div>
+<div class="body"><b>Folder</b><select id="where"></select><b>Song title</b><input id="title">
+<b>Lyrics</b><div class="tools"><button id="upper">Uppercase Converter</button><button id="lower">Lowercase Converter</button>
+<button class="main" id="auto">Auto Space Verse</button><button id="spaces">All Spaces</button></div>
+<div id="note"></div><textarea id="lyrics" placeholder="Leave an empty line between slides"></textarea></div>
+<div class="foot"><button class="main" id="save">Save Song</button><button id="cancel">Cancel</button></div></div></div>
 <script>
 const $ = id => document.getElementById(id);
-let key = localStorage.getItem("key") || sessionStorage.getItem("key") || "", data = {songs: [], folders: []}, editing = null;
-function say(t) { $("message").textContent = t; }
+let key = localStorage.getItem("key") || sessionStorage.getItem("key") || "";
+let data = {songs: [], folders: [], displays: [], live: {}}, shown = "", connected = false;
+let selected = null, expanded = false, page = 0, editing = null, busy = false;
+const open = new Set();
+let current = "";
+const say = t => { $("message").textContent = t; };
+const id = s => JSON.stringify([s.title, s.folder, s.lyrics]);
+const pages = s => s.lyrics.trim().split(/\n\s*\n/).map(p => p.trim()).filter(p => p);
+const song = () => data.songs.find(s => id(s) === selected);
+const live = () => data.live[$("display").value];
+
 async function call(path, body) {
   const r = await fetch(path, {method: body ? "POST" : "GET", headers: {"X-Key": key},
                                body: body ? JSON.stringify(body) : undefined});
@@ -412,80 +522,185 @@ async function call(path, body) {
   if (!r.ok) throw Object.assign(new Error(j.error), {status: r.status});
   return j;
 }
+function accept(j) {
+  const text = JSON.stringify(j);
+  if (text !== shown) { shown = text; data = j; draw(); }
+}
+function showLogin() { connected = false; $("app").hidden = true; $("editor").hidden = true; $("login").hidden = false; }
 async function load() {
   try {
-    data = await call("/api/library");
+    accept(await call("/api/library"));
     sessionStorage.setItem("key", key);
     if ($("remember").checked) localStorage.setItem("key", key);
-    $("login").hidden = true; $("app").hidden = false; draw();
-  } catch (e) { say(e.status ? e.message : "Cannot reach the main PC."); }
+    if (!connected) say("");
+    connected = true; $("login").hidden = true; $("app").hidden = false;
+  } catch (e) {
+    say(e.status ? e.message : "Cannot reach the main PC.");
+    if (e.status === 401) showLogin();
+  }
 }
 async function change(body, done) {
-  try { data = await call("/api/change", body); say(done); draw(); return true; }
+  if (busy) return false;
+  busy = true;
+  try { accept(await call("/api/change", body)); say(done || ""); return true; }
   catch (e) {
     say(e.status ? e.message : "Cannot reach the main PC. Your change may not be saved.");
     if (e.status === 409) await load();
     return false;
-  }
+  } finally { busy = false; }
 }
-function el(tag, text, click) {
-  const n = document.createElement(tag); n.textContent = text; if (click) n.onclick = click; return n;
+function el(tag, cls, text, click) {
+  const n = document.createElement(tag); n.className = cls; n.textContent = text;
+  if (click) n.onclick = click; return n;
 }
 function draw() {
+  const choice = $("display").value;
+  $("display").textContent = "";
+  for (const d of data.displays) {
+    const o = el("option", "", d.name + (d.here ? " (control window)" : "")); o.value = d.idx; o.disabled = d.here;
+    $("display").append(o);
+  }
+  const usable = data.displays.filter(d => !d.here);
+  $("display").value = usable.some(d => String(d.idx) === choice) ? choice : usable.length ? usable[0].idx : "";
+  drawList(); drawPreview();
+}
+function drawList() {
   const q = $("search").value.trim().toLowerCase(), list = $("list");
   list.textContent = "";
   for (const name of [...data.folders, ""]) {
     const songs = data.songs.filter(s => s.folder === name &&
       (s.title + " " + s.lyrics + " " + s.folder).toLowerCase().includes(q));
     if (!songs.length && (q || !name)) continue;
-    const head = el("h2", name || "Not in a folder");
-    if (name) head.append(" ", el("button", "Rename", () => {
-      const n = prompt("New folder name", name);
-      if (n) change({op: "rename_folder", folder: name, name: n}, "Folder renamed.");
-    }), el("button", "Delete", () => {
-      if (confirm("Delete the folder " + name + "? Its songs are kept."))
-        change({op: "delete_folder", folder: name}, "Folder deleted.");
-    }));
-    list.append(head);
-    for (const s of songs) {
-      const row = el("div", ""); row.className = "song";
-      const actions = el("span", "");
-      actions.append(el("button", "Edit", () => edit(s)), el("button", "Delete", () => {
-        if (confirm("Delete " + s.title + "?")) change({op: "delete_song", old: s}, "Song deleted.");
+    const isOpen = !name || q || open.has(name);
+    if (name) {
+      const row = el("div", "folder", "");
+      row.append(el("b", "", (isOpen ? "▼  " : "▶  ") + name + "  (" + songs.length + ")", () => {
+        if (open.has(name)) { open.delete(name); current = ""; } else { open.add(name); current = name; }
+        drawList();
+      }), el("button", "", "Rename", async () => {
+        const n = (prompt("Folder name", name) || "").trim();
+        if (n && n !== name && await change({op: "rename_folder", folder: name, name: n}, "Folder renamed.")) {
+          if (open.delete(name)) open.add(n);
+          if (current === name) current = n;
+          drawList();
+        }
+      }), el("button", "red", "Delete", () => {
+        if (confirm("Delete the folder " + name + "? Its songs are kept."))
+          change({op: "delete_folder", folder: name}, "Folder deleted.");
       }));
-      row.append(el("span", s.title), actions); list.append(row);
+      list.append(row);
+    } else if (data.folders.length) list.append(el("div", "muted", "Not in a folder"));
+    if (!isOpen) continue;
+    for (const s of songs) {
+      const on = id(s) === selected, inside = name ? " inside" : "";
+      const row = el("div", "song" + (on ? " on" : "") + inside, "", () => {
+        expanded = !(on && expanded); selected = id(s); if (!on) page = 0; drawList(); drawPreview();
+      });
+      row.append(el("span", "", s.title), el("span", "", on && expanded ? "▼" : "▶"));
+      list.append(row);
+      if (on && expanded) pages(s).forEach((text, i) => list.append(
+        el("div", "slide" + (i === page ? " on" : "") + inside, text, () => {
+          page = i; drawList(); drawPreview();
+          if (live()) present();          // already on screen: jump to this slide, as on the PC
+        })));
     }
   }
+  if (!list.children.length) list.append(el("div", "muted", "No saved songs found"));
 }
-function edit(song) {
-  editing = song;
-  $("heading").textContent = song ? "Edit song" : "New song";
+function drawPreview() {
+  const now = live(), s = song(), list = s ? pages(s) : [];
+  // while the selected song is on screen, follow the screen
+  if (now && s && now.title === s.title && now.text === (list[now.page] || "") && page !== now.page) {
+    page = now.page; drawList();
+  }
+  page = Math.max(0, Math.min(page, list.length - 1));
+  const onScreen = now && (!s || now.title === s.title);
+  $("preview").textContent = onScreen ? now.text : s ? list[page] || "" : "Select a song or add a new song";
+  $("status").textContent = now ? "LIVE: " + now.title + " (" + (now.page + 1) + " of " + now.total + ")"
+                                : !$("display").value ? "No second screen is available on the main PC."
+                                : "Not on screen (the preview shows the words only)";
+  $("present").disabled = !s || !$("display").value;
+  $("close").disabled = !now;
+  $("edit").disabled = $("remove").disabled = !s;
+  $("prev").disabled = $("next").disabled = !now && !s;
+}
+function present() {
+  const s = song();
+  if (s) change({op: "present", old: s, page: page, display: Number($("display").value)});
+}
+function step(delta) {
+  if (live()) return change({op: "step", delta: delta, display: Number($("display").value)});
+  page += delta; drawPreview(); drawList();
+}
+function edit(s) {
+  editing = s;
+  $("heading").textContent = s ? "Edit Song" : "New Song";
   $("where").textContent = "";
   for (const name of ["", ...data.folders]) {
-    const o = el("option", name || "(No folder)"); o.value = name; $("where").append(o);
+    const o = el("option", "", name || "(No folder)"); o.value = name; $("where").append(o);
   }
-  $("where").value = song ? song.folder : "";
-  $("title").value = song ? song.title : "";
-  $("lyrics").value = song ? song.lyrics : "";
-  $("editor").hidden = false; $("title").focus(); scrollTo(0, 0);
+  $("where").value = s ? s.folder : current;
+  $("title").value = s ? s.title : "";
+  $("lyrics").value = s ? s.lyrics : "";
+  $("note").textContent = "";
+  $("editor").hidden = false;
 }
-$("connect").onclick = () => { key = $("key").value.trim(); say(""); load(); };
+// the same text tools as the PC's song editor
+const clean = () => $("lyrics").value.replace(/\r\n?/g, "\n");
+$("upper").onclick = () => { $("lyrics").value = clean().toUpperCase(); };
+$("lower").onclick = () => { $("lyrics").value = clean().toLowerCase(); };
+$("spaces").onclick = () => {
+  const lines = clean().split("\n").map(l => l.trim()).filter(l => l);
+  if (lines.length) $("lyrics").value = lines.join("\n\n");
+  $("note").textContent = lines.length ? "Done! " + lines.length + " lines, one per slide." : "Enter some lyrics first.";
+};
+$("auto").onclick = () => {
+  const heading = /^\s*\[?\s*(?:verse\s*\d*|chorus|pre[- ]?chorus|bridge|intro|outro|tag|refrain|interlude)\s*\]?\s*:?\s*$/i;
+  const slides = [];
+  for (const block of clean().split(/\n\s*\n/)) {
+    const lines = block.split("\n").map(l => l.replace(/[ \t]+/g, " ").trim()).filter(l => l);
+    if (!lines.length) continue;
+    const head = heading.test(lines[0]) ? lines.shift() : "";
+    if (!lines.length) slides.push(head);
+    for (let i = 0; i < lines.length; i += 2) {
+      const part = lines.slice(i, i + 2);
+      if (head && !i) part.unshift(head);
+      slides.push(part.join("\n"));
+    }
+  }
+  if (slides.length) $("lyrics").value = slides.join("\n\n");
+  $("note").textContent = slides.length ? "Done! " + slides.length + " slides." : "Enter some lyrics first.";
+};
+$("save").onclick = async () => {
+  const s = {title: $("title").value.trim(), lyrics: clean().trim(), folder: $("where").value};
+  if (!s.title || !s.lyrics) { $("note").textContent = "Enter a song title and lyrics."; return; }
+  const before = [selected, expanded];
+  selected = id(s); expanded = true; page = 0;
+  if (s.folder) open.add(s.folder);
+  if (await change({op: "save_song", old: editing, ...s}, "Saved on the main PC.")) { $("editor").hidden = true; draw(); }
+  else { [selected, expanded] = before; $("note").textContent = $("message").textContent; }
+};
+$("cancel").onclick = $("x").onclick = () => { $("editor").hidden = true; };
+$("add").onclick = () => edit(null);
+$("edit").onclick = () => { if (song()) edit(song()); };
+$("remove").onclick = () => {
+  const s = song();
+  if (s && confirm("Delete " + s.title + "?")) change({op: "delete_song", old: s}, "Song deleted.");
+};
+$("folder").onclick = async () => {
+  const n = (prompt("Folder name (example: Sunday Service 12/27/2026)") || "").trim();
+  if (n && await change({op: "new_folder", name: n}, "Folder created.")) { open.add(n); current = n; drawList(); }
+};
+$("present").onclick = present;
+$("prev").onclick = () => step(-1);
+$("next").onclick = () => step(1);
+$("close").onclick = () => change({op: "close", display: Number($("display").value)});
+$("display").onchange = drawPreview;
+$("search").oninput = drawList;
+$("connect").onclick = () => { key = $("key").value.trim().toLowerCase(); say(""); load(); };
 $("key").onkeydown = e => { if (e.key === "Enter") $("connect").click(); };
 $("logout").onclick = () => { sessionStorage.removeItem("key"); localStorage.removeItem("key"); location.reload(); };
-$("reload").onclick = () => { say(""); load(); };
-$("search").oninput = draw;
-$("add").onclick = () => edit(null);
-$("folder").onclick = () => {
-  const n = prompt("Folder name (example: Sunday Service 12/27/2026)");
-  if (n) change({op: "new_folder", name: n}, "Folder created.");
-};
-$("cancel").onclick = () => { $("editor").hidden = true; };
-$("save").onclick = async () => {
-  $("save").disabled = true;
-  if (await change({op: "save_song", old: editing, title: $("title").value, lyrics: $("lyrics").value,
-                    folder: $("where").value}, "Saved on the main PC.")) $("editor").hidden = true;
-  $("save").disabled = false;
-};
+setInterval(() => { if (connected && !busy && !document.hidden) load(); }, 3000);   // follow the main PC
 if (key) load();
 </script></body></html>
 """

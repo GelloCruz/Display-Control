@@ -1,6 +1,6 @@
-﻿# What's New in Display Control 1.1.13
+﻿# What's New in Display Control 1.1.14
 
-## Remote access from your computer or phone
-- Add and edit lyrics and folders from a web browser, using Tailscale and a private access key.
-- On a phone, add the page to your Home Screen with its own icon.
-- Option to remember the key on your own device.
+## New phone remote
+- The remote page now looks like the Saved Lyrics window.
+- Preview, Previous, Next, Present song and Close screen from your phone.
+- Song editor with the same text tools as on the PC.
