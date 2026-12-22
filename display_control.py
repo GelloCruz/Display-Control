@@ -22,6 +22,7 @@ import threading
 import time
 import tkinter as tk
 import remote_access
+import remote_client
 from collections import OrderedDict
 from pathlib import Path
 from tkinter import font as tkfont
@@ -2913,6 +2914,7 @@ class App:
         self.test_btn = self.btn(bar, "Test mode", self.open_test_mode, small=True)
         self.test_btn.pack(side="left")
         self.btn(bar, "Remote access", self.open_remote_access, small=True).pack(side="left", padx=(6, 0))
+        self.btn(bar, "Control another PC", self.open_remote_control, small=True).pack(side="left", padx=(6, 0))
         self.bar_status = tk.Label(bar, text="", bg=BG, fg=ACCENT_TXT, font=(UI_FONT, 10))
         self.bar_status.pack(side="left", padx=10)
 
@@ -5450,7 +5452,7 @@ class App:
             messagebox.showinfo("Display Control", f"Display {m.idx} is the display this control window is on. "
                                 "Pick another display, or move this window to a different display first.")
             return
-        if mode == "message":
+        if mode == "message" and not arg:          # another PC sends the text along
             arg = simpledialog.askstring("Message", f"Text to show on display {m.idx}:", parent=self.root)
             if not arg:
                 return
@@ -6078,6 +6080,11 @@ class App:
             return
         self.quit()
 
+    def open_remote_control(self):
+        colors = dict(bg=BG, card=CARD, fg=FG, muted=MUTED, input=INPUT, accent=ACCENT,
+                      on_accent=ON_ACCENT, bad=BAD, font=UI_FONT)
+        remote_client.open_window(self, DATA_DIR, colors)
+
     def open_remote_access(self):
         remote = self.remote
         d = tk.Toplevel(self.root)
@@ -6098,7 +6105,7 @@ class App:
                 tk.Label(d, text=text, bg=CARD, fg=color, justify="left", wraplength=430,
                          font=(UI_FONT, 10, "bold" if bold else "normal")).pack(anchor="w", padx=16, pady=3)
 
-            label("Add and edit lyrics from another computer's web browser, using Tailscale.")
+            label("Let a phone, a web browser or Display Control on another PC control this one, using Tailscale.")
             on = remote.server is not None
             label("Remote access is ON" if on else "Remote access is OFF", bold=True)
             if remote.error:

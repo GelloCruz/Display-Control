@@ -14,6 +14,7 @@ Run every screen from one Windows app. Send a PowerPoint, a countdown timer, a m
 - Video, audio and image playback with a seek bar, 10 second back and forward, pause and resume from the same spot, loop, mute and volume
 - Dark, light or "Match Windows" theme, any installed font, and adjustable text size (Settings, Appearance)
 - Copy (mirror) one display onto another
+- Control another PC: on the PC to be controlled, click **Remote access** and turn it on; on the other, click **Control another PC** and paste the address and access key (both PCs need Tailscale)
 
 Lyrics and lyrics-background preferences are stored locally in `%APPDATA%\DisplayControl` when installed (`saved_lyrics.json` and `lyrics_style.json`), so they remain writable even when the app is installed under Program Files and survive app upgrades. When running from source, the files are stored beside the Python script. Existing files beside an older installed executable are read as a migration fallback.
 

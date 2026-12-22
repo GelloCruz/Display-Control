@@ -10,6 +10,9 @@ __pycache__/
 # personal / generated at run time
 settings.json
 display_names.json
+remote.json
+remote_peers.json
+remote_media/
 error_log.txt
 
 # optional timer sound (add your own, not committed)

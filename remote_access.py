@@ -310,6 +310,58 @@ def control_screen(app, data):
     window.draw_lyrics()
 
 
+def state(app):
+    """Screens, timer, media and PowerPoint, for another PC running Display Control."""
+    here = app.controller_monitor()
+    ppt = app.ppt_mon if app.ppt_ctl is not None else None
+    screens = []
+    for m in app.mons:
+        window = app.windows.get(m.idx)
+        showing = window.title if window else "PowerPoint" if ppt and ppt.idx == m.idx else ""
+        screens.append({"idx": m.idx, "name": app.display_name(m), "here": bool(here and here.idx == m.idx),
+                        "showing": showing, "preview": bool(window and window.mode != "mirror")})
+    media = app.active_media()
+    return {"screens": screens,
+            "timer": {"text": app.timer_text(), "running": app.running, "done": app.done},
+            "media": os.path.basename(media.arg[0]) if media and media.player else "",
+            "ppt": {"slide": app.ppt_last_idx, "count": app.ppt_count} if ppt else None}
+
+
+def control_app(app, data):
+    """Screens, timer, media and PowerPoint buttons pressed on another PC. Runs on the Tk thread."""
+    op, action = data.get("op"), data.get("action")
+    if op == "screen":
+        mon = next((m for m in app.mons if m.idx == data.get("display")), None)
+        if mon is None:
+            raise Conflict("That screen is no longer connected.")
+        if action == "close":
+            if app.ppt_ctl is not None and app.ppt_mon is not None and app.ppt_mon.idx == mon.idx:
+                app.stop_ppt()
+            app.close_display(mon.idx)
+            return
+        if action not in ("timer", "black", "message"):
+            raise ValueError("Unknown request.")
+        here = app.controller_monitor()
+        if here and here.idx == mon.idx:              # checked here so no message box opens on the PC
+            raise ValueError("The control window is on that screen. Choose another screen.")
+        text = str(data.get("text") or "").strip()[:500]
+        if action == "message" and not text:
+            raise ValueError("Type a message first.")
+        app.show(mon, action, text if action == "message" else None)
+    elif op == "timer" and action == "toggle":
+        app.toggle()
+    elif op == "timer" and action == "reset":
+        app.reset()
+    elif op == "timer" and action == "set":
+        app.set_time(max(1, min(359999, int(data.get("seconds") or 0))))
+    elif op == "media" and action in ("toggle", "restart", "stop"):
+        getattr(app, "media_" + action)()
+    elif op == "ppt" and action in ("next", "previous", "end"):
+        getattr(app, "ppt_" + action)()
+    else:
+        raise ValueError("Unknown request.")
+
+
 def library(app):
     keys = ("title", "lyrics", "folder")
     here = app.controller_monitor()
@@ -451,14 +503,20 @@ class RemoteAccess:
             def do_GET(self):
                 def work():
                     url = urlsplit(self.path)
+                    if url.path == "/api/state":
+                        if self.authorised():
+                            self.reply(200, remote.on_tk_thread(lambda: state(remote.app)))
+                        return
                     if url.path == "/api/frame":
                         if not self.authorised():
                             return
-                        wanted = parse_qs(url.query).get("display", [""])[0]
+                        query = parse_qs(url.query)
+                        wanted = query.get("display", [""])[0]
+                        anything = query.get("any", [""])[0] == "1"
 
-                        def lyrics_screen():       # only screens that are showing lyrics
-                            return next((w.mon for i, w in remote.app.windows.items()
-                                         if str(i) == wanted and w.mode == "lyrics"), None)
+                        def lyrics_screen():       # the web page only sees lyrics; never a copy of a screen
+                            return next((w.mon for i, w in remote.app.windows.items() if str(i) == wanted
+                                         and (w.mode == "lyrics" or (anything and w.mode != "mirror"))), None)
                         mon = remote.on_tk_thread(lyrics_screen)
                         if mon is None:
                             return self.reply(404, {"error": "Nothing on that screen."})
@@ -492,6 +550,9 @@ class RemoteAccess:
                     def change():
                         if data.get("op") == "style":
                             apply_style(remote.app, remote.media_dir, data)
+                            return library(remote.app)
+                        if data.get("op") in ("screen", "timer", "media", "ppt"):
+                            control_app(remote.app, data)
                             return library(remote.app)
                         screen = data.get("op") in ("present", "step", "close")
                         (control_screen if screen else apply_change)(remote.app, data)

@@ -1,4 +1,5 @@
-﻿# What's New in Display Control 1.1.16
+﻿# What's New in Display Control 1.1.17
 
-- Faster remote: a tapped slide shows right away.
-- New "Apply to all songs" button in Background & Effects, on the PC and the remote.
+- New "Control another PC" button: connect from Display Control on one computer to another using its address and access key.
+- Control its screens, timer, messages, saved lyrics, playing media and running PowerPoint show.
+- Update both computers to this version.
