@@ -3044,7 +3044,7 @@ class App:
         dialog.transient(self.root)
         dialog.resizable(False, False)
         dialog.configure(bg=CARD)
-        dialog.geometry("520x420")
+        dialog.geometry("520x500")
         dialog.grab_set()
 
         tk.Label(
@@ -3060,30 +3060,46 @@ class App:
             dialog, text="WHAT'S NEW",
             bg=CARD, fg=ACCENT_TXT, font=(UI_FONT, 9, "bold")
         ).pack(anchor="w", padx=22, pady=(0, 5))
+
+        # Keep the action buttons and status visible at the bottom of the dialog.
+        buttons = tk.Frame(dialog, bg=CARD)
+        buttons.pack(side="bottom", fill="x", padx=20, pady=(8, 16))
+
+        status = tk.Label(
+            dialog,
+            text=f"Ready to download Display Control {version}.",
+            bg=CARD, fg=MUTED, font=(UI_FONT, 9)
+        )
+        status.pack(side="bottom", anchor="w", padx=22, pady=(8, 2))
+
+        progress = ttk.Progressbar(
+            dialog, mode="determinate", maximum=100, length=450
+        )
+
+        # Release notes use the remaining space above the fixed bottom controls.
         notes_frame = tk.Frame(dialog, bg=CARD)
-        notes_frame.pack(fill="both", expand=True, padx=22)
+        notes_frame.pack(side="top", fill="both", expand=True, padx=22)
+
         notes_text = tk.Text(
-            notes_frame, wrap="word", height=9, bg=INPUT, fg=FG,
+            notes_frame, wrap="word", height=7, bg=INPUT, fg=FG,
             insertbackground=FG, relief="flat", borderwidth=0,
             padx=10, pady=8, font=(UI_FONT, 9), spacing1=2, spacing3=4
         )
-        notes_scroll = ttk.Scrollbar(notes_frame, orient="vertical", command=notes_text.yview)
+        notes_scroll = ttk.Scrollbar(
+            notes_frame, orient="vertical", command=notes_text.yview
+        )
         notes_text.configure(yscrollcommand=notes_scroll.set)
         notes_scroll.pack(side="right", fill="y")
         notes_text.pack(side="left", fill="both", expand=True)
-        update_notes = str(release.get("notes") or "No release notes were provided.")[:12000]
+
+        update_notes = str(
+            release.get("notes") or "No release notes were provided."
+        )[:12000]
         update_notes = re.sub(r"(?m)^#{1,6}\s*", "", update_notes)
         update_notes = re.sub(r"(?m)^\s*[-*]\s+", "• ", update_notes)
         update_notes = update_notes.replace("**", "").replace("`", "")
         notes_text.insert("1.0", update_notes)
         notes_text.configure(state="disabled")
-
-        progress = ttk.Progressbar(dialog, mode="determinate", maximum=100, length=450)
-        status = tk.Label(dialog, text=f"Ready to download Display Control {version}.",
-                          bg=CARD, fg=MUTED, font=(UI_FONT, 9))
-        status.pack(anchor="w", padx=22, pady=(10, 2))
-        buttons = tk.Frame(dialog, bg=CARD)
-        buttons.pack(side="bottom", fill="x", padx=20, pady=16)
 
         def skip():
             self._update_skipped_version = version
