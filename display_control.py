@@ -150,6 +150,7 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 DEFAULT_SOUND = APP_DIR / "undertaker_entrance.mp3"
 NAMES_FILE = DATA_DIR / "display_names.json"
 LYRICS_FILE = DATA_DIR / "saved_lyrics.json"
+LYRICS_FOLDERS_FILE = DATA_DIR / "lyrics_folders.json"
 LYRICS_STYLE_FILE = DATA_DIR / "lyrics_style.json"
 
 # ----------------------------------------------------------------------------
@@ -2813,6 +2814,9 @@ class App:
             if isinstance(saved_style, dict): self.lyrics_style.update(saved_style)
         except Exception: pass
         self.lyrics_songs = self.load_lyrics()
+        self.lyrics_folders = self.load_folders()
+        self.lyrics_open_folders = set()
+        self.lyrics_current_folder = ""          # new songs go into the folder clicked last
         self._editing_song = self._default_bg = None
         self.lyrics_manager = None
         self._last_ptr = None
@@ -3387,6 +3391,108 @@ class App:
             messagebox.showerror("Saved Lyrics", f"Could not save lyrics.\n\n{e}", parent=self.root)
             return False
 
+    # ---------- lyric folders ----------
+    # A song remembers its folder in its own "folder" field, so saved_lyrics.json stays a plain list.
+    # The folder names are saved separately too, so that an empty folder is not lost.
+    def load_folders(self):
+        try:
+            names = json.loads(LYRICS_FOLDERS_FILE.read_text(encoding="utf-8"))
+            names = [n for n in names if isinstance(n, str) and n]
+        except Exception:
+            names = []
+        for song in self.lyrics_songs:
+            if song.get("folder") and song["folder"] not in names:
+                names.append(song["folder"])
+        return names
+
+    def save_folders(self):
+        try:
+            LYRICS_FOLDERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            temp = LYRICS_FOLDERS_FILE.with_suffix(".json.tmp")
+            temp.write_text(json.dumps(self.lyrics_folders, ensure_ascii=False, indent=2), encoding="utf-8")
+            temp.replace(LYRICS_FOLDERS_FILE)
+            return True
+        except Exception as e:
+            messagebox.showerror("Saved Lyrics", f"Could not save folders.\n\n{e}", parent=self.root)
+            return False
+
+    def ask_folder_name(self, title, current=""):
+        name = simpledialog.askstring(title, "Folder name (example: Sunday Service 12/27/2026):",
+                                      initialvalue=current, parent=self.lyrics_manager)
+        name = (name or "").strip()
+        if not name or name == current:
+            return None
+        if any(n.casefold() == name.casefold() and n != current for n in self.lyrics_folders):
+            messagebox.showinfo(title, "A folder with that name already exists.", parent=self.lyrics_manager)
+            return None
+        return name
+
+    def new_folder(self):
+        name = self.ask_folder_name("New Folder")
+        if name:
+            self.lyrics_folders.append(name)
+            self.save_folders()
+            self.lyrics_open_folders.add(name)
+            self.lyrics_current_folder = name
+            self.refresh_lyrics_list()
+
+    def rename_folder(self, old):
+        name = self.ask_folder_name("Rename Folder", old)
+        if not name:
+            return
+        self.lyrics_folders[self.lyrics_folders.index(old)] = name
+        for song in self.lyrics_songs:
+            if song.get("folder") == old:
+                song["folder"] = name
+        self.save_folders()
+        self.save_lyrics()
+        if old in self.lyrics_open_folders:
+            self.lyrics_open_folders.discard(old)
+            self.lyrics_open_folders.add(name)
+        if self.lyrics_current_folder == old:
+            self.lyrics_current_folder = name
+        self.refresh_lyrics_list()
+
+    def delete_folder(self, name):
+        if not messagebox.askyesno("Delete folder", f"Delete the folder '{name}'?\n\n"
+                                   "Its songs are kept and moved out of the folder.", parent=self.lyrics_manager):
+            return
+        for song in self.lyrics_songs:
+            if song.get("folder") == name:
+                song.pop("folder")
+        self.lyrics_folders.remove(name)
+        self.save_lyrics()
+        self.save_folders()
+        self.lyrics_open_folders.discard(name)
+        if self.lyrics_current_folder == name:
+            self.lyrics_current_folder = ""
+        self.refresh_lyrics_list()
+
+    def toggle_folder(self, name):
+        self.lyrics_open_folders ^= {name}
+        self.lyrics_current_folder = name if name in self.lyrics_open_folders else ""
+        page = self.lyrics_page
+        self.refresh_lyrics_list()
+        self.lyrics_page = page          # opening a folder must not move the song being presented
+        self.draw_lyrics_manager_preview()
+
+    def add_folder_row(self, name, count, is_open, searching):
+        bg = "#2b313c"
+        row = tk.Frame(self.lyrics_list_frame, bg=bg, cursor="hand2")
+        row.pack(fill="x", pady=(4, 0))
+        if not searching:
+            for text, cmd, color in (("Delete", self.delete_folder, "#ff7b7b"), ("Rename", self.rename_folder, FG)):
+                link = tk.Label(row, text=text, bg=bg, fg=color, font=(UI_FONT, 8), padx=5)
+                link.pack(side="right")
+                link.bind("<Button-1>", lambda e, c=cmd: (c(name), "break")[1])
+        label = tk.Label(row, text=f"{'▼' if is_open else '▶'}  {name}  ({count})", bg=bg, fg=FG,
+                         font=(UI_FONT, 10, "bold"), anchor="w", justify="left", padx=7, pady=6,
+                         wraplength=max(120, self.lyrics_list_canvas.winfo_width() - 120))
+        label.pack(side="left", fill="x", expand=True)
+        if not searching:
+            for widget in (row, label):
+                widget.bind("<Button-1>", lambda e: (self.toggle_folder(name), "break")[1])
+
     def style_for(self, song):
         """The shared lyrics style, with this song's own background on top."""
         style = dict(self.lyrics_style)
@@ -3434,6 +3540,7 @@ class App:
         # manually when they want to browse its lyric sections.
         self.lyrics_expanded_index = None
         self._lyrics_accordion_initialized = True
+        self.btn(left, "＋ New Folder", self.new_folder, small=True).pack(fill="x", padx=10, pady=(0, 4))
         list_shell = tk.Frame(left, bg="#0b0d11")
         list_shell.pack(fill="both", expand=True, padx=10, pady=4)
         self.lyrics_list_canvas = tk.Canvas(list_shell, bg="#0b0d11", highlightthickness=0, bd=0)
@@ -3658,12 +3765,14 @@ class App:
         q = self.lyrics_search_var.get().strip().casefold()
         self.lyrics_filtered = []
         for i, song in enumerate(self.lyrics_songs):
-            if q and q not in (song.get("title", "") + " " + song.get("lyrics", "")).casefold():
+            if q and q not in " ".join(song.get(k, "") for k in ("title", "lyrics", "folder")).casefold():
                 continue
             self.lyrics_filtered.append(i)
 
         if self.lyrics_selected_index not in self.lyrics_filtered:
-            self.lyrics_selected_index = self.lyrics_filtered[0] if self.lyrics_filtered else None
+            self.lyrics_selected_index = next(
+                (i for i in self.lyrics_filtered if q or not self.lyrics_songs[i].get("folder")
+                 or self.lyrics_songs[i]["folder"] in self.lyrics_open_folders), None)
         # Songs remain collapsed on initial display. None is also preserved
         # during search/refresh unless the user explicitly expands a song.
         if self.lyrics_expanded_index is not None and self.lyrics_expanded_index not in self.lyrics_filtered:
@@ -3672,17 +3781,39 @@ class App:
         for child in self.lyrics_list_frame.winfo_children():
             child.destroy()
 
-        if not self.lyrics_filtered:
+        if not self.lyrics_filtered and (q or not self.lyrics_folders):
             tk.Label(self.lyrics_list_frame, text="No saved songs found", bg="#0b0d11",
                      fg=MUTED, font=(UI_FONT, 10), pady=18).pack(fill="x")
-        for index in self.lyrics_filtered:
+        # folders first, then songs that are in no folder; a search opens every folder with a match
+        rows = []
+        for name in self.lyrics_folders:
+            inside = [i for i in self.lyrics_filtered if self.lyrics_songs[i].get("folder") == name]
+            if q and not inside:
+                continue
+            is_open = bool(q) or name in self.lyrics_open_folders
+            rows.append((name, len(inside), is_open))
+            if is_open:
+                rows.extend(inside)
+        loose = [i for i in self.lyrics_filtered if not self.lyrics_songs[i].get("folder")]
+        if loose and self.lyrics_folders:
+            rows.append(None)
+        rows.extend(loose)
+        for index in rows:
+            if index is None:
+                tk.Label(self.lyrics_list_frame, text="Not in a folder", bg="#0b0d11", fg=MUTED,
+                         font=(UI_FONT, 9), anchor="w", padx=7).pack(fill="x", pady=(8, 0))
+                continue
+            if isinstance(index, tuple):
+                self.add_folder_row(*index, bool(q))
+                continue
             song = self.lyrics_songs[index]
+            indent = (14, 0) if song.get("folder") else 0
             expanded = index == self.lyrics_expanded_index
             selected = index == self.lyrics_selected_index
             bar_bg = "#ffd900" if selected and expanded else ("#e7c400" if selected else "#191c22")
             bar_fg = "#171717" if selected else FG
             bar = tk.Frame(self.lyrics_list_frame, bg=bar_bg, cursor="hand2")
-            bar.pack(fill="x", pady=(2, 0))
+            bar.pack(fill="x", pady=(2, 0), padx=indent)
             title = tk.Label(bar, text=song.get("title", "Untitled song"), bg=bar_bg,
                              fg=bar_fg, font=(UI_FONT, 10, "bold"), anchor="w", padx=7, pady=5)
             title.pack(side="left", fill="x", expand=True)
@@ -3695,7 +3826,7 @@ class App:
 
             if expanded:
                 section_host = tk.Frame(self.lyrics_list_frame, bg="#101216", padx=7, pady=6)
-                section_host.pack(fill="x", pady=(0, 5))
+                section_host.pack(fill="x", pady=(0, 5), padx=indent)
                 sections = [part.strip() for part in re.split(r"\n\s*\n", song.get("lyrics", "").strip()) if part.strip()]
                 if not sections:
                     tk.Label(section_host, text="No lyric sections", bg="#101216", fg=MUTED,
@@ -3797,6 +3928,14 @@ class App:
 
         tk.Label(win, text="Song title", bg=BG, fg=FG,
                  font=(UI_FONT, 10, "bold")).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+        picker = tk.Frame(win, bg=BG)
+        picker.grid(row=0, column=0, sticky="e", padx=14, pady=(8, 0))
+        no_folder = "(No folder)"
+        current = song.get("folder", "") if song else self.lyrics_current_folder
+        folder_var = tk.StringVar(value=current or no_folder)
+        tk.Label(picker, text="Folder", bg=BG, fg=FG, font=(UI_FONT, 10, "bold")).pack(side="left", padx=(0, 6))
+        ttk.Combobox(picker, textvariable=folder_var, state="readonly", width=34,
+                     values=[no_folder] + self.lyrics_folders).pack(side="left")
         title = tk.Entry(win, bg=INPUT, fg=FG, insertbackground=FG,
                          relief="flat", font=(UI_FONT, 12))
         title.grid(row=1, column=0, sticky="ew", padx=14)
@@ -3963,6 +4102,9 @@ class App:
             record = {"title": name, "lyrics": lyrics}
             if song is not None and song.get("bg"):
                 record["bg"] = song["bg"]
+            folder = folder_var.get()
+            if folder != no_folder:
+                record["folder"] = folder
             previous = list(self.lyrics_songs)
             if song is None:
                 self.lyrics_songs.append(record)
@@ -3970,6 +4112,10 @@ class App:
                 idx = self.lyrics_songs.index(song)
                 self.lyrics_songs[idx] = record
             if self.save_lyrics():
+                if "folder" in record:
+                    self.lyrics_open_folders.add(record["folder"])   # show where the song went
+                    self.save_folders()
+                self.lyrics_selected_index = self.lyrics_songs.index(record)
                 self.refresh_lyrics_list()
                 win.destroy()
             else:

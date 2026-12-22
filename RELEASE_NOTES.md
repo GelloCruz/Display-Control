@@ -1,5 +1,6 @@
-﻿# What's New in Display Control 1.1.10
+﻿# What's New in Display Control 1.1.11
 
-## Test mode
-- Try the app without a monitor or projector using 1 to 6 test screens.
-- Test screens appear only in their preview panels in the control window.
+## Lyrics folders
+- Group songs into folders, for example by service date.
+- Create, rename and delete folders. Deleting a folder keeps its songs.
+- Search finds songs in every folder.
