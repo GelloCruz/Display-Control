@@ -1,6 +1,6 @@
-﻿# What's New in Display Control 1.1.11
+﻿# What's New in Display Control 1.1.13
 
-## Lyrics folders
-- Group songs into folders, for example by service date.
-- Create, rename and delete folders. Deleting a folder keeps its songs.
-- Search finds songs in every folder.
+## Remote access from your computer or phone
+- Add and edit lyrics and folders from a web browser, using Tailscale and a private access key.
+- On a phone, add the page to your Home Screen with its own icon.
+- Option to remember the key on your own device.
