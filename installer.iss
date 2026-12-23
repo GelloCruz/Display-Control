@@ -1,5 +1,5 @@
-; Inno Setup script for Display Control  (compiled by build_exe.bat)
-#define AppName "Display Control"
+; Inno Setup script for Tanghal Deck  (compiled by build_exe.bat)
+#define AppName "Tanghal Deck"
 #ifndef AppVersion
 #define AppVersion "1.0"
 #endif
@@ -9,7 +9,7 @@
 AppId={{8C1B3A52-5E0F-4D6B-9A44-DC2026D15B1A}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppPublisher=Display Control
+AppPublisher=Tanghal Deck
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -31,6 +31,11 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 
 [Files]
 Source: "dist\DisplayControl\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+; remove the shortcuts that used the old name
+Type: files; Name: "{autoprograms}\Display Control.lnk"
+Type: files; Name: "{autodesktop}\Display Control.lnk"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"

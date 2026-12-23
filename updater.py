@@ -1,4 +1,4 @@
-"""Secure GitHub Releases updater for Display Control (Windows)."""
+"""Secure GitHub Releases updater for Tanghal Deck (Windows)."""
 import hashlib
 import json
 import os
@@ -209,7 +209,7 @@ def launch_installer_after_exit(
 
     if not app_exe.is_file():
         raise FileNotFoundError(
-            f"Display Control executable was not found: {app_exe}"
+            f"Tanghal Deck executable was not found: {app_exe}"
         )
 
     process_id = int(process_id or os.getpid())
@@ -240,7 +240,7 @@ function Show-UpdateError([string]$message) {
         Add-Type -AssemblyName System.Windows.Forms
         [System.Windows.Forms.MessageBox]::Show(
             $message,
-            'Display Control Update',
+            'Tanghal Deck Update',
             'OK',
             'Error'
         ) | Out-Null
@@ -271,7 +271,7 @@ try {
 
     while (Get-Process -Id $appPid -ErrorAction SilentlyContinue) {
         if ((Get-Date) -ge $deadline) {
-            throw 'Display Control did not close within 90 seconds. The installation was cancelled. Close the application and try again.'
+            throw 'Tanghal Deck did not close within 90 seconds. The installation was cancelled. Close the application and try again.'
         }
 
         Start-Sleep -Milliseconds 250

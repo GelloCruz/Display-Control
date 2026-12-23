@@ -1,4 +1,4 @@
-"""Display Control for Windows.
+"""Tanghal Deck for Windows.
 
 Send a timer, a black screen, a message, a PowerPoint show, a video / audio / image
 file, or a copy of another display to a chosen monitor or projector, and watch every
@@ -2482,7 +2482,7 @@ class DisplayWindow:
 
 class SlideExporter(threading.Thread):
     """Exports slide images in the background, using its own read-only PowerPoint
-    instance, so the Display Control window never freezes while previews are built."""
+    instance, so the Tanghal Deck window never freezes while previews are built."""
 
     def __init__(self, path, folder, count):
         super().__init__(daemon=True)
@@ -2560,7 +2560,7 @@ class SlideExporter(threading.Thread):
 
 class PptController(threading.Thread):
     """Owns the PowerPoint slide show. ALL PowerPoint calls happen on this thread, so the
-    Display Control window never waits for PowerPoint (which is what caused the freezes)."""
+    Tanghal Deck window never waits for PowerPoint (which is what caused the freezes)."""
 
     def __init__(self, path, mon, mon_name, loop):
         super().__init__(daemon=True)
@@ -2596,7 +2596,7 @@ class PptController(threading.Thread):
 
     def _position(self, show, pres, wait=5.0):
         """Place the slide show window exactly on the chosen display and keep it above the
-        Display Control windows (which are topmost). Waits until PowerPoint has created it."""
+        Tanghal Deck windows (which are topmost). Waits until PowerPoint has created it."""
         try:
             import win32gui
             import win32con
@@ -2906,7 +2906,7 @@ class PreviewWorker(threading.Thread):
 class App:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("Display Control")
+        self.root.title("Tanghal Deck")
         self.settings = Settings(SETTINGS_FILE)
         apply_appearance(self.root, self.settings)
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -3062,7 +3062,7 @@ class App:
 
         top = tk.Frame(c, bg=BG)
         top.pack(fill="x", padx=16, pady=(10, 8))
-        tk.Label(top, text="Display Control", font=(UI_FONT, 14, "bold"), bg=BG, fg=FG).pack(side="left")
+        tk.Label(top, text="Tanghal Deck", font=(UI_FONT, 14, "bold"), bg=BG, fg=FG).pack(side="left")
         self.btn(top, "⚙  Settings", self.open_settings, small=True).pack(side="right")
         self.btn(top, "▦  Customize", self.open_customize, small=True).pack(side="right", padx=(6, 6))
         self.btn(top, "Check for updates", self.check_for_updates, small=True).pack(side="right", padx=6)
@@ -3150,7 +3150,7 @@ class App:
             return
         if latest_release is None:
             if not silent:
-                messagebox.showerror("Updates", "The updater module is unavailable. Please reinstall Display Control.", parent=self.root)
+                messagebox.showerror("Updates", "The updater module is unavailable. Please reinstall Tanghal Deck.", parent=self.root)
             return
         if self._update_check_running:
             return
@@ -3175,7 +3175,7 @@ class App:
                 available = version_tuple(release["version"])
                 if available <= current:
                     if not silent:
-                        messagebox.showinfo("Display Control is up to date", f"You are using version {APP_VERSION}.\n\nNo newer version is available.", parent=self.root)
+                        messagebox.showinfo("Tanghal Deck is up to date", f"You are using version {APP_VERSION}.\n\nNo newer version is available.", parent=self.root)
                     return
                 if self._update_skipped_version == release["version"] and silent:
                     return
@@ -3237,7 +3237,7 @@ class App:
         notes = notes.replace("**", "").replace("`", "")
 
         dialog = tk.Toplevel(self.root)
-        dialog.title("What's New in Display Control")
+        dialog.title("What's New in Tanghal Deck")
         dialog.transient(self.root)
         dialog.resizable(True, True)
         dialog.configure(bg=CARD)
@@ -3250,7 +3250,7 @@ class App:
             bg=CARD, fg=GOOD, font=(UI_FONT, 10, "bold")
         ).pack(anchor="w", padx=22, pady=(20, 4))
         tk.Label(
-            dialog, text=f"What's New in Display Control {version}",
+            dialog, text=f"What's New in Tanghal Deck {version}",
             bg=CARD, fg=FG, font=(UI_FONT, 17, "bold")
         ).pack(anchor="w", padx=22, pady=(0, 8))
         tk.Label(
@@ -3301,7 +3301,7 @@ class App:
     def show_update_dialog(self, release):
         version = release["version"]
         dialog = tk.Toplevel(self.root)
-        dialog.title("Display Control Update")
+        dialog.title("Tanghal Deck Update")
         dialog.transient(self.root)
         dialog.resizable(False, False)
         dialog.configure(bg=CARD)
@@ -3329,7 +3329,7 @@ class App:
 
         status = tk.Label(
             dialog,
-            text=f"Ready to download Display Control {version}.",
+            text=f"Ready to download Tanghal Deck {version}.",
             bg=CARD, fg=MUTED, font=(UI_FONT, 9)
         )
         status.pack(side="bottom", anchor="w", padx=22, pady=(8, 2))
@@ -3394,7 +3394,7 @@ class App:
             try:
                 progress.stop()
                 progress.configure(mode="determinate", maximum=100, value=100)
-                status.config(text="Download verified. Closing Display Control and starting setup...")
+                status.config(text="Download verified. Closing Tanghal Deck and starting setup...")
                 set_buttons_enabled(False)
                 dialog.update_idletasks()
 
@@ -5473,7 +5473,7 @@ class App:
         self.exporter.start()
 
         win = self.ppt_remote = tk.Toplevel(self.root)
-        win.title("PowerPoint Remote – Display Control")
+        win.title("PowerPoint Remote – Tanghal Deck")
         win.configure(bg=BG)
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         win.geometry(f"{min(1180, int(sw * 0.85))}x{min(780, int(sh * 0.85))}+80+60")
@@ -5838,7 +5838,7 @@ class App:
     def show(self, m, mode, arg=None):
         here = self.controller_monitor()
         if here and here.idx == m.idx:
-            messagebox.showinfo("Display Control", f"Display {m.idx} is the display this control window is on. "
+            messagebox.showinfo("Tanghal Deck", f"Display {m.idx} is the display this control window is on. "
                                 "Pick another display, or move this window to a different display first.")
             return
         if mode == "message" and not arg:          # another PC sends the text along
@@ -6211,7 +6211,7 @@ class App:
                 pass
         s = self.settings
         dlg = self.dialog = tk.Toplevel(self.root)
-        dlg.title("Settings – Display Control")
+        dlg.title("Settings – Tanghal Deck")
         dlg.configure(bg=BG)
         dlg.transient(self.root)
         sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
@@ -6418,7 +6418,7 @@ class App:
             if appearance_changed and not err:
                 if messagebox.askyesno("Restart to apply",
                                        "The new look will be used the next time the app starts.\n\n"
-                                       "Restart Display Control now? Anything shown on the displays will close.",
+                                       "Restart Tanghal Deck now? Anything shown on the displays will close.",
                                        parent=self.root):
                     self.restart_app()
 
@@ -6498,7 +6498,7 @@ class App:
                 tk.Label(d, text=text, bg=CARD, fg=color, justify="left", wraplength=430,
                          font=(UI_FONT, 10, "bold" if bold else "normal")).pack(anchor="w", padx=16, pady=3)
 
-            label("Let a phone, a web browser or Display Control on another PC control this one, using Tailscale.")
+            label("Let a phone, a web browser or Tanghal Deck on another PC control this one, using Tailscale.")
             on = remote.server is not None
             label("Remote access is ON" if on else "Remote access is OFF", bold=True)
             if remote.error:
@@ -6513,7 +6513,7 @@ class App:
                         tk.Label(row, text=f"{name}:  {value}", bg=CARD, fg=FG,
                                  font=(UI_FONT, 11)).pack(side="left")
                         self.btn(row, "Copy", lambda v=value: copy(v), small=True).pack(side="right")
-                    label("Keep the key private. This PC must stay on, awake and running Display Control.", MUTED)
+                    label("Keep the key private. This PC must stay on, awake and running Tanghal Deck.", MUTED)
                 else:
                     label("Tailscale is not connected. Install it, sign in, then click Check again.", "#ff7b7b")
             row = tk.Frame(d, bg=CARD)
