@@ -1,5 +1,5 @@
 """Camera & Live window: preview a camera and microphone, record, and stream to Facebook Live."""
-import atexit, collections, json, math, os, re, socket, subprocess, threading, time
+import atexit, collections, json, math, os, re, socket, subprocess, sys, threading, time
 import tkinter as tk
 from tkinter import ttk, messagebox
 from pathlib import Path
@@ -9,6 +9,8 @@ PW, PH = 960, 540
 FB_SERVER = "rtmps://live-api-s.facebook.com:443/rtmp/"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _window = None
+# keeps Windows from slowing the video down when another window is in front
+BUSY_PRIORITY = getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0)
 NO_MIC, NO_SOUND, NO_DISPLAY = "(no microphone)", "(off)", "(none)"
 CAMERA_ONLY, FULL, CORNER = "(camera only)", "Full screen", "Small, over the camera"
 SOUND_ON = "(on)"                               # record the default speaker or earphones
@@ -16,35 +18,10 @@ CHUNK = 1024
 FOLDER = Path.home() / "Videos" / "Display Control"
 SIZES = {"480p": (854, 480), "720p": (1280, 720), "1080p": (1920, 1080),
          "1440p (recording only)": (2560, 1440)}
-RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
-
-
-def output_dimensions(cfg):
-    """Keep approximately the selected resolution's pixel budget at the chosen aspect ratio."""
-    base_width, base_height = SIZES.get(cfg.get("size", "720p"), SIZES["720p"])
-    ratio = cfg.get("ratio", "16:9")
-    try:
-        rw, rh = (float(part) for part in ratio.split(":", 1))
-        aspect = rw / rh
-    except (ValueError, ZeroDivisionError):
-        aspect = 16 / 9
-    # The selected resolution's short edge is the reference dimension. Portrait
-    # ratios rotate that reference so 720p portrait becomes 720x1280.
-    if aspect >= 1:
-        height = base_height
-        width = max(2, int(round(height * aspect / 2) * 2))
-    else:
-        width = base_height
-        height = max(2, int(round(width / aspect / 2) * 2))
-    return width, height
-
-
-def preview_dimensions(width, height):
-    """A light 960-pixel-long-edge preview with the exact output aspect ratio."""
-    scale = min(960 / width, 960 / height)
-    return max(2, int(round(width * scale / 2) * 2)), max(2, int(round(height * scale / 2) * 2))
-DEFAULTS = dict(cam="", mic="", speaker=SOUND_ON, soundver="2", mode="Auto", profile="Facebook Live - Stable",
-                size="720p", ratio="16:9", fps="30", stream_fps="30", vbitrate="3500", preset="ultrafast",
+# aspect ratio -> preview size sent back to this window
+ASPECTS = {"16:9": (PW, PH), "4:3": (720, 540), "1:1": (720, 720), "9:16": (406, 720)}
+DEFAULTS = dict(aspect="16:9", pipx="1", pipy="1", pipw="", cam="", mic="", speaker=SOUND_ON, soundver="2", mode="Auto", profile="Facebook Live - Stable",
+                size="720p", fps="30", stream_fps="30", vbitrate="3500", preset="ultrafast",
                 recording_format="MP4", abitrate="128", rate="48000", channels="Stereo",
                 micdb="0", spkdb="-8", micmute="", spkmute="", out="", source=CAMERA_ONLY, layout=FULL, keep=True)
 
@@ -57,6 +34,16 @@ FB_PROFILES = {
     "Facebook Live - 1080p60": dict(size="1080p", stream_fps="60", vbitrate="8000",
                                     preset="ultrafast", abitrate="128", rate="48000", channels="Stereo"),
 }
+
+
+def output_size(size, aspect):
+    """Width and height of the live / recorded picture. The resolution sets the shorter side."""
+    if aspect == "16:9" or aspect not in ASPECTS:
+        return SIZES[size]
+    short = SIZES[size][1]
+    w, h = map(int, aspect.split(":"))
+    long = round(short * max(w, h) / min(w, h) / 2) * 2             # H.264 needs even numbers
+    return (long, short) if w >= h else (short, long)
 
 
 def ffmpeg_exe():
@@ -98,10 +85,25 @@ def clock(seconds):
     return f"{t // 3600:02}:{t // 60 % 60:02}:{t % 60:02}"
 
 
+# both pictures are stamped with the same PC clock, so neither one can fall behind the other
+CLOCK = "settb=1/1000000,setpts=RTCTIME"
+
+
+def small_rect(picture, width, height, at, share):
+    """Where the small display goes. at = position (0 to 1), share = its part of the frame width."""
+    gap = width // 50
+    share = share or (0.6 if height > width else 0.4)
+    ratio = picture[0] / picture[1]
+    w = min(width * share, width - 2 * gap, (height - 2 * gap) * ratio)
+    w, h = max(1, round(w)), max(1, round(w / ratio))
+    return (gap + round(at[0] * max(0, width - w - 2 * gap)),
+            gap + round(at[1] * max(0, height - h - 2 * gap)), w, h)
+
+
 def draw_caption(canvas, text):
     """White lyric line with a dark edge, centred near the bottom of the picture."""
     width, height = canvas.size
-    draw, size = ImageDraw.Draw(canvas), height // 20
+    draw, size = ImageDraw.Draw(canvas), min(width, height) // 20
     while True:
         for name in ("seguisb.ttf", "segoeui.ttf", "arial.ttf", "DejaVuSans.ttf"):
             try:
@@ -293,6 +295,67 @@ class Mixer:
             server.close()
 
 
+def system_specs():
+    """Processor name, processor threads and memory (GB) of this computer."""
+    name, memory = "Unknown processor", 0
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            name = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+    except (ImportError, OSError):
+        pass
+    try:
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                (field, ctypes.c_ulonglong) for field in
+                ("total", "free", "page_total", "page_free", "virtual_total", "virtual_free", "extended")]
+
+        status = Status(length=ctypes.sizeof(Status))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            memory = round(status.total / 1024 ** 3)
+    except (AttributeError, OSError):
+        pass
+    return name, os.cpu_count() or 2, memory
+
+
+# best first: size, video bitrate, encoder speed
+LEVELS = (("1080p", "5500", "veryfast"), ("1080p", "5500", "ultrafast"), ("720p", "3500", "veryfast"),
+          ("720p", "3500", "ultrafast"), ("480p", "2000", "ultrafast"))
+
+
+def encode_speed(size, bitrate, preset):
+    """How many times faster than real time this computer encodes 3 seconds of test video."""
+    width, height = SIZES[size]
+    command = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+               f"testsrc2=size={width}x{height}:rate=30", "-t", "3", "-c:v", "libx264", "-preset", preset,
+               "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-b:v", bitrate + "k", "-f", "null", "-"]
+    began = time.monotonic()
+    subprocess.run(command, check=True, capture_output=True, creationflags=NO_WINDOW, timeout=60)
+    return 3 / max(0.01, time.monotonic() - began)
+
+
+def recommend(camera_height):
+    """Pick the best level that fits the specifications and passes a short speed test."""
+    name, threads, memory = system_specs()
+    limit = 1080
+    if threads <= 4 or 0 < memory < 8:
+        limit = 720
+    if threads <= 2 or 0 < memory < 4:
+        limit = 480
+    if camera_height:                              # enlarging the camera picture adds no detail
+        limit = min(limit, max(480, camera_height))
+    for size, bitrate, preset in LEVELS:
+        # needs spare power for the preview, the other displays and the rest of the app
+        if SIZES[size][1] <= limit and encode_speed(size, bitrate, preset) >= 2.5:
+            break
+    values = dict(profile="Custom", size=size, vbitrate=bitrate, preset=preset, fps="30", stream_fps="30",
+                  abitrate="128", rate="48000", channels="Stereo")
+    specs = f"{name}\n{threads} threads" + (f", {memory} GB RAM" if memory else "")
+    return values, specs
+
+
 def recording_format(cfg):
     """Return a known FFmpeg muxer and extension for the selected recording format."""
     formats = {"MP4": ("mp4", ".mp4"), "MKV": ("matroska", ".mkv"), "MOV": ("mov", ".mov")}
@@ -305,25 +368,36 @@ def recording_format(cfg):
 
 def build_command(source, cfg, record=None, url=None, port=None, vport=None):
     """One FFmpeg process does everything, because a camera can only be opened once."""
-    width, height = output_dimensions(cfg)
-    preview_width, preview_height = preview_dimensions(width, height)
-    graph = (f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={cfg['fps']},format=yuv420p[cam];"
-             f"[cam][{2 if record or url else 1}:v]overlay=eof_action=pass,format=yuv420p")
+    aspect = cfg.get("aspect") if cfg.get("aspect") in ASPECTS else "16:9"
+    width, height = output_size(cfg["size"], aspect)
+    pw, ph = ASPECTS[aspect]
+    # 16:9 shows the whole camera picture; the other shapes crop it to fill the frame
+    if aspect == "16:9":
+        shape = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
+    else:
+        shape = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
     encode = bool(record or url)
     if encode:
-        graph += f",split[encsrc][p];[encsrc]fps={cfg.get('stream_fps', '30')}[enc];[p]"
+        graph = (f"[0:v]{shape},setsar=1,{CLOCK},fps={cfg['fps']},format=yuv420p,split[cam][p];"
+                 f"[2:v]{CLOCK}[scr];"
+                 f"[cam][scr]overlay=eof_action=pass,setpts=PTS-STARTPTS,fps={cfg.get('stream_fps', '30')},"
+                 f"format=yuv420p[enc];"
+                 f"[p]setpts=PTS-STARTPTS,scale={pw}:{ph}[pv]")
     else:
-        graph += ","
-    # The UI refreshes at ~30 FPS; producing a 60 FPS preview only doubles
-    # scaling/pipe work while live and can compete with the Facebook encoder.
-    graph += f"scale={preview_width}:{preview_height}:flags=fast_bilinear,fps=30[pv]"
+        # nothing to wait for: every camera frame is shown as soon as it arrives
+        if aspect == "16:9":
+            shape = f"scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2"
+        else:
+            shape = f"scale={pw}:{ph}:force_original_aspect_ratio=increase,crop={pw}:{ph}"
+        graph = f"[0:v]{shape},setsar=1[pv]"
     inputs = list(source)
     if encode:
         inputs += ["-thread_queue_size", "1024", "-f", "s16le",
                    "-ar", "48000", "-ac", "2", "-i", f"tcp://127.0.0.1:{port}"]
-    inputs += ["-thread_queue_size", "8", "-f", "rawvideo", "-pix_fmt", "rgba", "-video_size", f"{width}x{height}",
-                "-framerate", "30", "-i", f"tcp://127.0.0.1:{vport}"]      # efficient 30 FPS screen capture; output is composed at 60 FPS
+        inputs += ["-thread_queue_size", "1", "-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo",
+                   "-pix_fmt", "rgba", "-video_size", f"{width}x{height}",
+                   "-framerate", "30", "-i", f"tcp://127.0.0.1:{vport}"]
     cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostats", "-y", *inputs, "-filter_complex", graph]
     if encode:
         rate = int(cfg["vbitrate"])
@@ -360,7 +434,7 @@ def build_command(source, cfg, record=None, url=None, port=None, vport=None):
             # Flush FLV/RTMP packets promptly instead of accumulating muxer delay.
             cmd += ["-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0",
                     "-f", "flv", url]
-    return cmd + ["-map", "[pv]", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    return cmd + ["-map", "[pv]", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
 
 
 class CameraWindow:
@@ -379,10 +453,14 @@ class CameraWindow:
         self.source = (None, False)                 # (display sent to Facebook, small in the corner)
         self.mode, self.key, self.since = "", "", 0
         self.errors = collections.deque(maxlen=6)
+        self.dragging = None                         # the resize bar being dragged, if any
         w = self.win = tk.Toplevel(app.root)
         w.title("Camera & Live")
         w.configure(bg=c["BG"])
-        w.geometry("1100x700")
+        w.geometry("1400x820")
+        # Keep enough room for the four control panels so they do not collapse
+        # into narrow columns when the user resizes the window.
+        w.minsize(1100, 650)
         try:
             w.state("zoomed")                      # fill the screen
         except tk.TclError:
@@ -391,6 +469,20 @@ class CameraWindow:
         w.protocol("WM_DELETE_WINDOW", self.close)
         self.v = {k: (tk.BooleanVar if k == "keep" else tk.StringVar)(w, value=saved.get(k, d))
                   for k, d in DEFAULTS.items()}
+        try:                                        # where the small display sits, 0 to 1
+            self.pip_at = (float(self.v["pipx"].get()), float(self.v["pipy"].get()))
+        except ValueError:
+            self.pip_at = (1.0, 1.0)
+        try:
+            self.pip_share = float(self.v["pipw"].get())
+        except ValueError:
+            self.pip_share = None                    # not resized yet: the usual size
+        self.pip = self.grab = self.photo = self.shot = self.picture = None
+        self.redrawing, self.watching = False, True
+        self.frames, self.counted = 0, time.monotonic()
+        self.ticked, self.stall, self.grab_cost = time.monotonic(), 0.0, 0.0
+        threading.Thread(target=self.capture_display, daemon=True).start()
+        self.meters_due = 0
         self.cam, self.mic, self.stream_key = self.v["cam"], self.v["mic"], tk.StringVar(w)
         self.server = tk.StringVar(w, value=FB_SERVER)
 
@@ -400,6 +492,7 @@ class CameraWindow:
             label = tk.Label(bar, text=text, bg=c["CARD"], fg=c["MUTED"], font=("Segoe UI", 11), padx=12)
             label.pack(side="right")
             return label
+        self.fps_label = indicator("Camera -- fps")
         self.net_label = indicator("↑ -- Mbps   ↓ -- Mbps")
         self.rec_label = indicator("● REC 00:00:00")
         self.live_label = indicator("◉ LIVE 00:00:00")
@@ -418,22 +511,26 @@ class CameraWindow:
         rows.pack(fill="both", expand=True, padx=6, pady=6)
         stage = tk.Frame(rows, bg="black")
         docks = paned(rows, "horizontal")
+        self.smooth_sashes(rows)
+        self.smooth_sashes(docks)
         rows.add(stage, minsize=160, stretch="always")
         rows.add(docks, minsize=230, height=370, stretch="never")
         stage.pack_propagate(False)
         self.view = tk.Label(stage, bg="black", fg="white", text="Opening the camera…")
         self.view.pack(expand=True, fill="both")
-        self.view.bind("<Configure>", self._schedule_preview_resize, add="+")
-        self._preview_resizing = False
-        self._preview_resize_job = None
-        self._latest_picture = None
-        self._last_view_size = None
-        self._last_screen_size = None
-        self._last_screen_source_size = None
+        self.view.bind("<Motion>", self.pip_hover)
+        self.view.bind("<Button-1>", self.pip_press)
+        self.view.bind("<B1-Motion>", self.pip_move)
+        self.view.bind("<ButtonRelease-1>", self.pip_release)
+        for wheel in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.view.bind(wheel, self.pip_wheel)
 
         def dock(title, width, expand=False):
             f = tk.Frame(docks, bg=c["CARD"])
-            docks.add(f, width=width, minsize=200, stretch="always" if expand else "never")
+            # Let every dock share available width. Fixed-width panes caused
+            # the mixer, lyrics and controls to get clipped during resizing.
+            minimum = 170 if title == "Controls" else 190
+            docks.add(f, width=width, minsize=minimum, stretch="always")
             tk.Label(f, text=title, bg=c["PANEL"], fg=c["FG"], anchor="w", padx=8, pady=4).pack(fill="x")
             body = tk.Frame(f, bg=c["CARD"], padx=8, pady=6)
             body.pack(fill="both", expand=True)
@@ -494,6 +591,56 @@ class CameraWindow:
         atexit.register(self.stop)
         self.win.after(33, self.tick)              # meters keep running even if a device fails
         self.reload()
+
+    def smooth_sashes(self, pane):
+        """Resize live, but at a steady pace with a full repaint after every step."""
+        def press(event):
+            found = pane.identify(event.x, event.y)
+            if found:
+                index = int(found[0])
+                x, y = pane.sash_coord(index)
+                self.dragging = {"index": index, "dx": event.x - x, "dy": event.y - y,
+                                 "to": None, "job": None}
+            return "break"                           # replaces Tk's own dragging
+
+        def motion(event):
+            d = self.dragging
+            if d:
+                d["to"] = (event.x - d["dx"], event.y - d["dy"])
+                if d["job"] is None:                 # many mouse moves become one resize
+                    d["job"] = pane.after(15, move)
+            return "break"
+
+        def move():
+            d = self.dragging
+            if d and d["to"]:
+                d["job"] = None
+                pane.sash_place(d["index"], *d["to"])
+                self.repaint()
+
+        def release(event):
+            d = self.dragging
+            if d:
+                if d["job"] is not None:
+                    pane.after_cancel(d["job"])
+                move()
+                self.dragging = None
+            return "break"
+
+        pane.bind("<Button-1>", press)
+        pane.bind("<B1-Motion>", motion)
+        pane.bind("<ButtonRelease-1>", release)
+
+    def repaint(self):
+        """Lay out now, then make Windows redraw every panel so no old copies stay behind."""
+        self.win.update_idletasks()
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+            redraw = ctypes.windll.user32.RedrawWindow
+            redraw.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+            # invalidate + erase + include child windows + draw immediately
+            redraw(self.win.winfo_id(), None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)
 
     def build_lyrics(self, body):
         self.song = tk.StringVar(self.win)
@@ -670,65 +817,155 @@ class CameraWindow:
     def pick_source(self):
         self.source = (self.monitors().get(self.v["source"].get()), self.v["layout"].get() == CORNER)
 
+    def pip_point(self, event):
+        """The mouse position on the picture, and what it is over: "size", "move" or nothing."""
+        if not (self.pip and self.proc):
+            return 0, 0, ""
+        left, top, w, h, width, height = self.pip
+        x = event.x - (self.view.winfo_width() - width) / 2
+        y = event.y - (self.view.winfo_height() - height) / 2
+        near = 24
+        if min(abs(x - left), abs(x - left - w)) <= near and min(abs(y - top), abs(y - top - h)) <= near:
+            return x, y, "size"
+        return x, y, "move" if left <= x <= left + w and top <= y <= top + h else ""
+
+    def pip_hover(self, event):
+        kind = self.pip_point(event)[2]
+        self.view.config(cursor={"size": "sizing", "move": "fleur"}.get(kind, ""))
+
+    def pip_press(self, event):
+        x, y, kind = self.pip_point(event)
+        if kind:
+            left, top, w, h = self.pip[:4]
+            # moving keeps the grabbed point under the mouse; resizing keeps the opposite corner still
+            self.grab = ((kind, x - left, y - top) if kind == "move" else
+                         (kind, left + w if x < left + w / 2 else left, top + h if y < top + h / 2 else top))
+
+    def pip_move(self, event):
+        if not (self.grab and self.pip):
+            return
+        x, y, _ = self.pip_point(event)
+        left, top, w, h, width, height = self.pip
+        kind, a, b = self.grab
+        if kind == "move":
+            self.pip_put(x - a, y - b, w, h)
+        else:
+            ratio = w / h
+            self.pip_resize(max(abs(x - a), abs(y - b) * ratio) / width,
+                            lambda nw, nh: (a - nw if x < a else a, b - nh if y < b else b))
+        self.redraw_soon()
+
+    def pip_resize(self, share, corner):
+        """Make the small display this wide; corner(w, h) says where its top left goes."""
+        left, top, w, h, width, height = self.pip
+        self.pip_share = max(0.15, min(0.95, share))
+        _, _, nw, nh = small_rect((w, h), width, height, (0, 0), self.pip_share)
+        self.pip_put(*corner(nw, nh), nw, nh)
+
+    def pip_put(self, left, top, w, h):
+        width, height = self.pip[4:]
+        gap = width // 50
+        def part(value, free):
+            return max(0.0, min(1.0, (value - gap) / free)) if free > 0 else 1.0
+        self.pip_at = (part(left, width - w - 2 * gap), part(top, height - h - 2 * gap))
+        self.pip = (gap + round(self.pip_at[0] * max(0, width - w - 2 * gap)),
+                    gap + round(self.pip_at[1] * max(0, height - h - 2 * gap)), w, h, width, height)
+
+    def pip_wheel(self, event):
+        if not self.pip_point(event)[2]:
+            return
+        left, top, w, h, width, _height = self.pip
+        up = getattr(event, "delta", 0) > 0 or getattr(event, "num", 0) == 4
+        self.pip_resize(w / width * (1.08 if up else 1 / 1.08),
+                        lambda nw, nh: (left + (w - nw) / 2, top + (h - nh) / 2))     # about the centre
+        self.pip_save()
+        self.redraw_soon()
+        return "break"
+
+    def pip_save(self):
+        self.v["pipx"].set(f"{self.pip_at[0]:.4f}")
+        self.v["pipy"].set(f"{self.pip_at[1]:.4f}")
+        self.v["pipw"].set(f"{self.pip_share:.4f}" if self.pip_share else "")
+        self.save()                                  # remembered for next time
+
+    def pip_release(self, _event):
+        if self.grab:
+            self.grab = None
+            self.pip_save()
+
+    def capture_display(self):
+        """Screenshots of the chosen display, on their own thread so nothing ever waits for them."""
+        sct = None
+        cost = 0.0
+        while self.watching:
+            # A test display is redrawn by the app itself for every picture, so a slow grab
+            # must leave the window enough time to stay responsive.
+            time.sleep(max(0.005, 1 / 30 - cost, 3 * cost))
+            m = self.source[0]
+            if not m or not self.proc:
+                self.shot = None
+                continue
+            began = time.monotonic()
+            try:
+                if m.virtual:
+                    picture = self.app.test_frame(m).copy()
+                else:
+                    if not sct:
+                        import mss
+                        sct = (getattr(mss, "MSS", None) or mss.mss)()
+                    grab = sct.grab({"left": m.left, "top": m.top, "width": m.w, "height": m.h})
+                    picture = Image.frombytes("RGB", grab.size, grab.bgra, "raw", "BGRX")
+                picture.thumbnail((1920, 1920), Image.Resampling.BILINEAR)
+                self.shot = picture if m == self.source[0] else None
+                cost = self.grab_cost = time.monotonic() - began
+            except Exception as e:
+                self.errors.append(f"Display capture: {e}")
+
+    def compose(self, canvas, shot):
+        """Put the display and the lyric line on a picture. Returns where the small display is."""
+        width, height = canvas.size
+        rect = None
+        if shot:
+            if self.source[1]:
+                rect = small_rect(shot.size, width, height, self.pip_at, self.pip_share)
+                canvas.paste(shot.resize(rect[2:], Image.Resampling.BILINEAR), rect[:2])
+                rect = (*rect, width, height)
+            else:
+                canvas.paste((0, 0, 0), (0, 0, width, height))
+                full = ImageOps.contain(shot, (width, height), Image.Resampling.BILINEAR)
+                canvas.paste(full, ((width - full.width) // 2, (height - full.height) // 2))
+        if self.caption:
+            try:
+                draw_caption(canvas, self.caption)
+            except Exception as e:
+                self.errors.append(f"Lyrics: {e}")
+        return rect
+
     def feed_display(self, server, proc, width, height):
-        """Capture the selected display at 30 FPS; FFmpeg composes the final output at 60 FPS."""
+        """Recording and live only: send the display and lyrics layer to FFmpeg at a steady 30 FPS."""
         try:
             sock = server.accept()[0]
         except OSError:
             return
         finally:
             server.close()
-        sct = None
-        frame_interval = 1.0 / 30.0
+        last, data = None, bytes(width * height * 4)     # see-through: only the camera shows
         due = time.monotonic()
-        # Reuse the raw-video frame buffer. Allocating a full RGBA canvas and
-        # converting BGRA -> RGB -> RGBA on every capture added avoidable work.
-        canvas = Image.new("RGBA", (width, height), (0, 0, 0, 255))
         with sock:
             while proc.poll() is None:
-                now = time.monotonic()
-                if now < due:
-                    time.sleep(due - now)
-                m, small = self.source
-                canvas.paste((0, 0, 0, 0 if small or not m else 255), (0, 0, width, height))
+                time.sleep(max(0, due - time.monotonic()))
+                shot = self.shot
+                now = (shot, self.source[1], self.pip_at, self.pip_share, self.caption)
+                if last is None or shot is not last[0] or now[1:] != last[1:]:
+                    last = now
+                    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+                    self.compose(canvas, shot)
+                    data = canvas.tobytes()
                 try:
-                    if m:
-                        if m.virtual:
-                            picture = self.app.test_frame(m)
-                        else:
-                            if not sct:
-                                import mss
-                                sct = (getattr(mss, "MSS", None) or mss.mss)()
-                            shot = sct.grab({"left": m.left, "top": m.top, "width": m.w, "height": m.h})
-                            # Keep the screenshot in RGBA directly; FFmpeg consumes RGBA.
-                            picture = Image.frombytes("RGBA", shot.size, shot.bgra, "raw", "BGRA")
-                        if small:
-                            box = (width * 2 // 5, height * 2 // 5)
-                            picture.thumbnail(box, Image.Resampling.BILINEAR)
-                            gap = width // 50
-                            canvas.paste(picture, (width - picture.width - gap, height - picture.height - gap))
-                        else:
-                            picture = ImageOps.fit(
-                                picture, (width, height),
-                                method=Image.Resampling.BILINEAR,
-                                centering=(0.5, 0.5)
-                            )
-                            canvas.paste(picture, (0, 0))
-                except Exception as e:
-                    self.errors.append(f"Display capture: {e}")
-                if self.caption:
-                    try:
-                        draw_caption(canvas, self.caption)
-                    except Exception as e:
-                        self.errors.append(f"Lyrics: {e}")
-                data = canvas.tobytes()
-                try:
-                    # Send the newest captured frame once. Do not burst duplicate frames
-                    # to catch up after a slow screen capture; that creates extra latency.
                     sock.sendall(data)
-                    due = max(due + frame_interval, time.monotonic())
                 except OSError:
                     return
+                due = max(due + 1 / 30, time.monotonic())
 
     def reload(self):
         if self.proc and self.mode in ("record", "live"):
@@ -857,7 +1094,7 @@ class CameraWindow:
         self.audio_codec_var = tk.StringVar(d, value="AAC")
         rows = (("Recommended configuration", "profile", list(FB_PROFILES)),
                 ("Camera mode", "mode", list(self.modes)), ("Output resolution", "size", list(SIZES)),
-                ("Ratio Configuration", "ratio", list(RATIOS)),
+                ("Aspect ratio", "aspect", list(ASPECTS)),
                 ("Camera capture FPS", "fps", ["24", "30", "50", "60"]),
                 ("Live / recording output FPS", "stream_fps", ["24", "30", "50", "60"]),
                 ("Video bitrate (kbps)", "vbitrate", ["1500", "2000", "2500", "3000", "3500", "4000", "4500", "5000", "5500", "6000", "8000", "9000", "12000"]),
@@ -891,18 +1128,61 @@ class CameraWindow:
                     for setting, value in FB_PROFILES.get(self.v["profile"].get(), {}).items():
                         self.v[setting].set(value)
                 widget.bind("<<ComboboxSelected>>", apply_profile)
+            if key == "aspect":
+                def apply_aspect(_event=None):        # shows at once, no Save needed
+                    self.save()
+                    self.start("preview")
+                widget.bind("<<ComboboxSelected>>", apply_aspect)
 
         note = ("Facebook profiles use H.264 video, AAC audio, CBR-style bitrate limits, "
                 "and a 2-second keyframe interval. MP4 is recommended for everyday recordings.")
         tk.Label(d, text=note, bg=self.c["BG"], fg=self.c["MUTED"], wraplength=430,
                  justify="left").grid(row=len(rows), column=0, columnspan=2, sticky="w", pady=(8, 0))
 
+        found = tk.Label(d, bg=self.c["BG"], fg=self.c["FG"], wraplength=430, justify="left")
+        found.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        result = []
+
+        def check_result():
+            if not result:
+                d.after(200, check_result)
+                return
+            recommended.config(state="normal")
+            if isinstance(result[0], Exception):
+                found.config(text=f"Could not test this computer: {result[0]}")
+                return
+            values, specs = result[0]
+            for setting, value in values.items():
+                self.v[setting].set(value)
+            found.config(text=f"{specs}\nApplied {values['size']} at {values['stream_fps']} FPS, "
+                              f"{values['vbitrate']} kbps, {values['preset']}. Click Save to keep it.\n"
+                              f"For going live, your upload speed should be at least "
+                              f"{int(values['vbitrate']) * 1.5 / 1000:.0f} Mbps.")
+
+        def use_recommended():
+            height = max((int(h) for h in re.findall(r"\d+x(\d+) @", " ".join(self.modes))), default=0)
+            result.clear()
+            recommended.config(state="disabled")
+            found.config(text="Checking your computer, please wait…")
+
+            def work():
+                try:
+                    result.append(recommend(height))
+                except Exception as e:
+                    result.append(e)
+
+            threading.Thread(target=work, daemon=True).start()
+            check_result()
+
+        recommended = self.btn(d, "Recommended Setting", use_recommended, small=True)
+        recommended.grid(row=len(rows) + 2, column=0, sticky="w", pady=(10, 0))
+
         def done():
             self.save()
             d.destroy()
             if self.proc:
                 self.start("preview")
-        self.btn(d, "Save", done, primary=True, small=True).grid(row=len(rows) + 1, column=1, sticky="e", pady=(10, 0))
+        self.btn(d, "Save", done, primary=True, small=True).grid(row=len(rows) + 2, column=1, sticky="e", pady=(10, 0))
 
     def start(self, mode):
         if self.starting:
@@ -920,9 +1200,8 @@ class CameraWindow:
             self.status.config(text="Choose a camera first.")
             return
         cfg = {k: v.get() for k, v in self.v.items()}
-        output_width, output_height = output_dimensions(cfg)
-        if mode == "live" and max(output_width, output_height) > 1920:
-            self.status.config(text="Facebook live output is limited to 1920 pixels on the long edge. Lower the resolution in Settings.")
+        if mode == "live" and SIZES[cfg["size"]][1] > 1080:
+            self.status.config(text="Facebook accepts up to 1080p. Lower the resolution in Settings.")
             return
         if cfg["mode"] != "Auto" and cfg["mode"] not in self.modes:
             try:
@@ -947,7 +1226,7 @@ class CameraWindow:
                 _, _, extension = recording_format(cfg)
                 record = folder / (time.strftime("%Y-%m-%d_%H-%M-%S") + extension)
                 saved = f"\nSaving to {record}"
-            source = ["-f", "dshow", "-rtbufsize", "256M", *self.modes.get(cfg["mode"], []), "-i", "video=" + cfg["cam"]]
+            source = ["-fflags", "nobuffer", "-flags", "low_delay", "-threads", "1", "-f", "dshow", "-rtbufsize", "64M", *self.modes.get(cfg["mode"], []), "-i", "video=" + cfg["cam"]]
             self.errors.clear()
             port = None
             if mode != "preview":
@@ -955,26 +1234,32 @@ class CameraWindow:
                 server.settimeout(20)
                 port = server.getsockname()[1]
                 threading.Thread(target=self.mixer.accept, args=(server,), daemon=True).start()
-            screen_server = socket.create_server(("127.0.0.1", 0))
-            screen_server.settimeout(20)
+            screen_server = vport = None
+            if mode != "preview":
+                screen_server = socket.create_server(("127.0.0.1", 0))
+                screen_server.settimeout(20)
+                vport = screen_server.getsockname()[1]
             self.pick_source()
             self.save()
-            self.preview_size = preview_dimensions(output_width, output_height)
-            self.proc = subprocess.Popen(build_command(source, cfg, record, url, port,
-                                                       screen_server.getsockname()[1]), stdin=subprocess.PIPE,
-                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+            self.proc = subprocess.Popen(build_command(source, cfg, record, url, port, vport), stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         creationflags=NO_WINDOW | BUSY_PRIORITY)
         except Exception as e:
             self.status.config(text=f"Could not start: {e}")
             return
         self.mode, self.since = mode, time.monotonic()
-        threading.Thread(target=self.feed_display, args=(screen_server, self.proc, output_width, output_height),
-                         daemon=True).start()
+        self.pip = self.grab = self.picture = self.frame = None
+        if screen_server:
+            threading.Thread(target=self.feed_display,
+                             args=(screen_server, self.proc, *output_size(cfg["size"], cfg["aspect"])),
+                             daemon=True).start()
         self.recording, self.living = bool(record), mode == "live"
         if mode != "preview":
             self.paint(self.stop_button, "■ Stop", self.c["BTN"])
             self.rec_label.config(text="● REC 00:00:00")
             self.live_label.config(text="◉ LIVE 00:00:00")
-        threading.Thread(target=self.read_video, args=(self.proc,), daemon=True).start()
+        threading.Thread(target=self.read_video, args=(self.proc, ASPECTS.get(cfg["aspect"], (PW, PH))),
+                         daemon=True).start()
         threading.Thread(target=self.read_errors, args=(self.proc,), daemon=True).start()
         if mode == "live":
             self.open_screen()
@@ -986,14 +1271,14 @@ class CameraWindow:
         if self.win.winfo_exists():
             self.start(mode)
 
-    def read_video(self, proc):
+    def read_video(self, proc, size):
+        length = size[0] * size[1] * 3
         while True:
-            frame_width, frame_height = getattr(self, "preview_size", (PW, PH))
-            frame_bytes = frame_width * frame_height * 3
-            data = proc.stdout.read(frame_bytes)
-            if len(data) < frame_bytes:
+            data = proc.stdout.read(length)
+            if len(data) < length:
                 return
-            self.frame = data
+            self.frames += 1
+            self.frame = (data, size)
 
     def read_errors(self, proc):
         for line in proc.stderr:
@@ -1002,71 +1287,84 @@ class CameraWindow:
                 text = text.replace(self.key, "<stream key>")   # never show the key
             self.errors.append(text)
 
-    def _schedule_preview_resize(self, _event=None):
-        """Debounce costly PhotoImage resampling while the user drags a window edge."""
-        self._preview_resizing = True
-        job = getattr(self, "_preview_resize_job", None)
-        if job:
-            try:
-                self.win.after_cancel(job)
-            except tk.TclError:
-                pass
-        self._preview_resize_job = self.win.after(140, self._finish_preview_resize)
-
-    def _finish_preview_resize(self):
-        self._preview_resize_job = None
-        self._preview_resizing = False
-        self._render_latest_frame()
-
-    def _render_latest_frame(self):
-        picture = getattr(self, "_latest_picture", None)
-        if picture is None or not self.win.winfo_exists():
-            return
-        vw, vh = max(2, self.view.winfo_width()), max(2, self.view.winfo_height())
-        fitted = ImageOps.contain(picture, (vw, vh), method=Image.Resampling.BILINEAR)
-        self.photo = ImageTk.PhotoImage(fitted, master=self.win)
-        self.view.config(image=self.photo, text="")
-        if self.screen:
-            sw, sh = self.screen.size
-            fitted = ImageOps.contain(picture, (sw, sh), method=Image.Resampling.BILINEAR)
-            screen_frame = Image.new("RGB", (sw, sh), "black")
-            screen_frame.paste(fitted, ((sw - fitted.width) // 2, (sh - fitted.height) // 2))
-            self.screen_photo = ImageTk.PhotoImage(screen_frame, master=self.win)
-            self.screen.picture.config(image=self.screen_photo)
-
     def tick(self):
         if not self.win.winfo_exists():
             return
+        now = time.monotonic()
+        self.stall, self.ticked = max(self.stall, now - self.ticked), now
         if self.frame:
-            frame_width, frame_height = getattr(self, "preview_size", (PW, PH))
-            try:
-                self._latest_picture = Image.frombytes("RGB", (frame_width, frame_height), self.frame)
-            except Exception:
-                self._latest_picture = None
+            data, size = self.frame
             self.frame = None
-            if not getattr(self, "_preview_resizing", False):
-                # Only render when the frame is new; resizing itself is debounced.
-                self._render_latest_frame()
-        for kind in self.strips:
-            self.draw_strip(kind)
+            self.picture = Image.frombytes("RGB", size, data)
+            self.redraw()
+            if self.screen:
+                picture = self.picture.copy()
+                self.compose(picture, self.shot)
+                # 16:9 fills the monitor. Other shapes keep the whole picture, with black bars.
+                method = ImageOps.fit if size == (PW, PH) else ImageOps.pad
+                self.screen_photo = ImageTk.PhotoImage(
+                    method(picture, self.screen.size, method=Image.Resampling.BILINEAR), master=self.win)
+                self.screen.picture.config(image=self.screen_photo)
+        if self.proc and time.monotonic() - self.counted >= 1:    # how fast the camera really is
+            self.fps_label.config(text=f"Camera {self.frames / (time.monotonic() - self.counted):.0f} fps   "
+                                       f"Freeze {self.stall * 1000:.0f} ms   "
+                                       f"Screen grab {self.grab_cost * 1000 if self.shot else 0:.0f} ms")
+            self.stall = 0.0
+            self.frames, self.counted = 0, time.monotonic()
+        meters = time.monotonic() >= self.meters_due
+        if meters:
+            self.meters_due = time.monotonic() + 0.05
+        for kind in self.strips if meters else ():
+            if not self.dragging:
+                self.draw_strip(kind)
             ch = self.mixer.channels.get(kind)
             if ch:
-                ch.levels = [max(-60, v - 2) for v in ch.levels]
+                ch.levels = [max(-60, v - 2) for v in ch.levels]      # fall back when the sound stops
         if self.errors and self.proc:
             latest = self.errors[-1]
             if "capture failed" in latest.lower() or "microphone stopped" in latest.lower():
                 self.status.config(text="Audio warning: " + latest[:180])
-        self.show_progress()
+        if meters:
+            self.show_progress()
         if self.proc and self.proc.poll() is not None:
-            self.proc = None
+            self.proc = self.picture = self.pip = None
             self.mixer.sink = None
             self.close_screen()
             self.view.config(image="", text="Camera stopped")
             self.status.config(text="The camera or stream stopped: " + " ".join(list(self.errors)[-3:]))
-            if self.mode == "preview" and self.retries:
+            if self.mode == "preview" and self.retries:      # a camera can need a moment to be free
                 self.retries -= 1
                 self.win.after(1500, lambda: self.proc or self.start("preview"))
-        self.win.after(33, self.tick)
+        self.win.after(10, self.tick)
+
+    def redraw_soon(self):
+        """Follow the mouse at once, without waiting for the next camera frame."""
+        if not self.redrawing:
+            self.redrawing = True
+            self.win.after_idle(self.redraw)
+
+    def redraw(self):
+        self.redrawing = False
+        if not self.picture or self.dragging or self.win.state() == "iconic":
+            return
+        pw, ph = self.picture.size
+        scale = min(self.view.winfo_width() / pw, self.view.winfo_height() / ph)
+        size = (max(1, int(pw * scale)), max(1, int(ph * scale)))
+        shown = self.picture.resize(size, Image.Resampling.BILINEAR)
+        self.pip = self.compose(shown, self.shot)
+        if self.pip:                                         # handles: drag a corner to resize
+            left, top, w, h = self.pip[:4]
+            draw = ImageDraw.Draw(shown)
+            draw.rectangle((left, top, left + w - 1, top + h - 1), outline=(255, 70, 70), width=2)
+            for x in (left, left + w - 1):
+                for y in (top, top + h - 1):
+                    draw.rectangle((x - 7, y - 7, x + 7, y + 7), fill="white", outline=(255, 70, 70))
+        if self.photo and (self.photo.width(), self.photo.height()) == size:
+            self.photo.paste(shown)                          # much cheaper than a new image
+        else:
+            self.photo = ImageTk.PhotoImage(shown, master=self.win)
+        if str(self.view.cget("image")) != str(self.photo):
+            self.view.config(image=self.photo, text="")
 
     def paint(self, button, text, color):
         """Change a button's label and colour, and keep the colour when the mouse moves over it."""

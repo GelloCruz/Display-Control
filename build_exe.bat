@@ -21,7 +21,7 @@ if errorlevel 1 goto notk
 echo.
 echo [1/4] Installing build tools and packages...
 %PY% -m pip install --upgrade pip
-%PY% -m pip install mss pillow pywin32 ffpyplayer imageio-ffmpeg numpy "soundcard>=0.4.4" pyinstaller
+%PY% -m pip install mss pillow pywin32 ffpyplayer imageio-ffmpeg numpy "soundcard>=0.4.4" PySide6 pyinstaller
 if errorlevel 1 goto pipfail
 
 echo.

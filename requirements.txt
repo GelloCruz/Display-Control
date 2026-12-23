@@ -5,3 +5,4 @@ ffpyplayer
 imageio-ffmpeg
 numpy
 soundcard>=0.4.4
+PySide6

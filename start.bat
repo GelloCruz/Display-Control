@@ -45,7 +45,7 @@ if errorlevel 1 (
   echo.
 )
 echo Installing camera and sound packages...
-%PY% -m pip install numpy imageio-ffmpeg "soundcard>=0.4.4"
+%PY% -m pip install numpy imageio-ffmpeg "soundcard>=0.4.4" PySide6
 if errorlevel 1 echo Could not install them. Camera ^& Live will have no sound until this works.
 echo Starting Display Control...
 %PY% display_control.py

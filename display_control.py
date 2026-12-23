@@ -184,6 +184,10 @@ NAMES_FILE = DATA_DIR / "display_names.json"
 LYRICS_FILE = DATA_DIR / "saved_lyrics.json"
 LYRICS_FOLDERS_FILE = DATA_DIR / "lyrics_folders.json"
 LYRICS_STYLE_FILE = DATA_DIR / "lyrics_style.json"
+DASHBOARD_FILE = DATA_DIR / "dashboard.json"
+SECTIONS = {"displays": "Displays", "timer": "Timer", "media": "Media"}
+CARD_BUTTONS = ("Timer", "Black", "Message", "PowerPoint", "Media", "Copy of", "Show Current PPT",
+                "Lyrics", "Duplicate to…", "Rename", "Close")
 
 # ----------------------------------------------------------------------------
 # Settings
@@ -1227,6 +1231,89 @@ class ScrollFrame(tk.Frame):
     def scroll(self, steps):
         if self.inner.winfo_reqheight() > self.canvas.winfo_height():
             self.canvas.yview_scroll(steps, "units")
+
+
+class Dragger:
+    """Smooth dragging for the resize bars, the same way as in the Camera & Live window."""
+    smooth_sashes = camera_live.CameraWindow.smooth_sashes
+    repaint = camera_live.CameraWindow.repaint
+
+    def __init__(self, win):
+        self.win, self.dragging = win, None
+
+    def grip(self, parent, value, apply, reset):
+        """A bar to drag up or down. value() is the current size; double-click resets it."""
+        bar = tk.Frame(parent, bg=BG, height=10, cursor="sb_v_double_arrow")
+        line = tk.Frame(bar, bg=BORDER, height=4, width=60, cursor="sb_v_double_arrow")
+        line.place(relx=0.5, rely=0.5, anchor="center")
+        state = {"job": None}
+
+        def press(e):
+            self.dragging = state
+            state.update(y=e.y_root, start=value(), to=None)
+
+        def move():
+            state["job"] = None
+            if state["to"] is not None:
+                apply(state["to"])
+                self.repaint()
+
+        def motion(e):
+            state["to"] = state["start"] + e.y_root - state["y"]
+            if state["job"] is None:
+                state["job"] = bar.after(15, move)
+
+        def release(e):
+            if state["job"] is not None:
+                bar.after_cancel(state["job"])
+            move()
+            self.dragging = None
+
+        def double(e):
+            reset()
+            self.repaint()
+
+        for w in (bar, line):
+            w.bind("<Button-1>", press)
+            w.bind("<B1-Motion>", motion)
+            w.bind("<ButtonRelease-1>", release)
+            w.bind("<Double-Button-1>", double)
+        return bar
+
+
+def wrap_buttons(row, buttons):
+    """Lay buttons out in as many lines as the row's width needs, so none gets cut off."""
+    last = [None]
+
+    def arrange(event=None):
+        width = row.winfo_width() if event else 10000
+        lines, used = [[]], 0
+        for b in buttons:
+            need = b.winfo_reqwidth() + 4
+            if lines[-1] and used + need > width:
+                lines.append([])
+                used = 0
+            lines[-1].append(b)
+            used += need
+        shape = [len(line) for line in lines]
+        if shape == last[0]:
+            return
+        last[0] = shape
+        for b in buttons:
+            b.pack_forget()
+        for child in row.winfo_children():
+            if getattr(child, "is_line", False):
+                child.destroy()
+        for line in lines:
+            holder = tk.Frame(row, bg=CARD)
+            holder.is_line = True
+            holder.pack(fill="x", pady=1)
+            holder.lower()                           # keep the buttons above their line
+            for b in line:
+                b.pack(in_=holder, side="left", padx=(0, 4), fill="x", expand=True)
+
+    row.bind("<Configure>", arrange)
+    arrange()
 
 
 class SeekBar(tk.Canvas):
@@ -2963,6 +3050,11 @@ class App:
     # ---------- main window ----------
     def build_ui(self):
         r = self.root
+        self.drag = Dragger(r)
+        self.preview_h = self.timer_size = None     # sizes picked by dragging (None = automatic)
+        self.media_extra = 0
+        self.card_widths = {}
+        self.load_dashboard()
         self.page = ScrollFrame(r, on_width=self.on_page_width)
         self.page.pack(fill="both", expand=True)
         self.wheel_targets[str(r)] = self.page.scroll
@@ -2972,6 +3064,7 @@ class App:
         top.pack(fill="x", padx=16, pady=(10, 8))
         tk.Label(top, text="Display Control", font=(UI_FONT, 14, "bold"), bg=BG, fg=FG).pack(side="left")
         self.btn(top, "⚙  Settings", self.open_settings, small=True).pack(side="right")
+        self.btn(top, "▦  Customize", self.open_customize, small=True).pack(side="right", padx=(6, 6))
         self.btn(top, "Check for updates", self.check_for_updates, small=True).pack(side="right", padx=6)
 
         bar = self.card(c, fill="x", padx=16)
@@ -2993,8 +3086,7 @@ class App:
         group("Remote")
         add("Remote access", self.open_remote_access)
         add("Control another PC", self.open_remote_control)
-        add("Camera & Live", lambda: camera_live.open_window(
-            self, {k: globals()[k] for k in ("BG", "CARD", "PANEL", "BTN", "FG", "MUTED", "INPUT")}, DATA_DIR / "camera_settings.json"))
+        add("Camera & Live", lambda: open_camera(self))
 
         status = tk.Frame(c, bg=BG)
         status.pack(fill="x", padx=16, pady=(4, 0))
@@ -3003,11 +3095,15 @@ class App:
         self.mouse_lbl = tk.Label(status, text="", bg=BG, fg=MUTED, font=(UI_FONT, 9), width=34, anchor="e")
         self.mouse_lbl.pack(side="right")
 
-        self.panels_frame = tk.Frame(c, bg=BG)
+        self.sections = {key: tk.Frame(c, bg=BG) for key in SECTIONS}
+        shows, timer, media = (self.sections[key] for key in SECTIONS)
+        self.panels_frame = tk.Frame(shows, bg=BG)
         self.panels_frame.pack(fill="x", padx=6)
         self.build_panels()
+        self.drag.grip(shows, self.current_preview_height, self.set_preview_height,
+                       self.reset_display_sizes).pack(fill="x", padx=16)
 
-        box = self.card(c, fill="x", padx=16, pady=14)
+        box = self.card(timer, fill="x", padx=16, pady=(4, 0))
         tk.Label(box, text="Timer", bg=PANEL, fg=FG, font=(UI_FONT, 10, "bold"), anchor="w",
                  padx=10, pady=5).pack(fill="x")
         self.digits = tk.Label(box, text=fmt(self.remaining), bg="black", fg="white", font=(DIGITS_FONT, 48))
@@ -3035,9 +3131,16 @@ class App:
         for label, sec in (("1 min", 60), ("5 min", 300), ("10 min", 600), ("25 min", 1500), ("1 hour", 3600)):
             self.btn(row, label, lambda s=sec: self.set_time(s), small=True).pack(side="left", padx=(0, 6))
 
-        self.build_media_card(c)
-        tk.Label(c, text="Space starts or pauses, R resets. Press Esc inside a display window to close it.",
-                 bg=BG, fg=MUTED, font=(UI_FONT, 10), wraplength=600).pack(pady=(0, 14))
+        self.drag.grip(timer, lambda: self.timer_size or max(36, min(130, int(self.page_width / 7))),
+                       self.set_timer_size, lambda: self.set_timer_size(None)).pack(fill="x", padx=16, pady=2)
+
+        self.build_media_card(media)
+        self.drag.grip(media, lambda: self.media_extra, self.set_media_extra,
+                       lambda: self.set_media_extra(0)).pack(fill="x", padx=16, pady=(2, 4))
+        self.tip = tk.Label(c, text="Space starts or pauses, R resets. Press Esc inside a display window to close it.",
+                 bg=BG, fg=MUTED, font=(UI_FONT, 10), wraplength=600)
+        self.apply_dashboard()
+        self.set_media_extra(self.media_extra)
 
     # ---------- application updates ----------
     def check_for_updates(self, silent=False):
@@ -3384,34 +3487,190 @@ class App:
     def relayout(self):
         self._relayout_job = None
         width = max(300, self.page_width - 24)
-        cols = max(1, min(max(1, len(self.mons)), width // 340))
+        cols = max(1, min(max(1, len(self.shown_mons())), width // 340))
         pw = max(180, min(460, width // cols - 44)) // 20 * 20
         size = max(36, min(130, int(self.page_width / 7)))
-        self.digits.config(font=(DIGITS_FONT, -size))
+        self.digits.config(font=(DIGITS_FONT, -(self.timer_size or size)))
         if (cols, pw) != self.layout_key:
             self.layout_key = (cols, pw)
             self.cols, self.pw = cols, pw
             self.build_panels()
 
+    # ---------- dashboard customizing ----------
+    def load_dashboard(self):
+        try:
+            data = json.loads(DASHBOARD_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        order = [k for k in data.get("order", []) if k in SECTIONS]
+        self.order = order + [k for k in SECTIONS if k not in order]
+        self.hidden = set(data.get("hidden", []))       # sections, displays and card buttons
+        self.preview_h = data.get("preview_h")
+        self.timer_size = data.get("timer_size")
+        self.media_extra = data.get("media_extra", 0)
+        self.card_widths = {int(k): v for k, v in data.get("card_widths", {}).items()}
+
+    def save_dashboard(self):
+        data = dict(order=self.order, hidden=sorted(self.hidden), preview_h=self.preview_h,
+                    timer_size=self.timer_size, media_extra=self.media_extra, card_widths=self.card_widths)
+        try:
+            DASHBOARD_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except OSError as e:
+            print("could not save the dashboard:", e)
+
+    def shown_mons(self):
+        return [m for m in self.mons if f"display:{m.idx}" not in self.hidden]
+
+    def apply_dashboard(self):
+        for frame in self.sections.values():
+            frame.pack_forget()
+        self.tip.pack_forget()
+        for key in self.order:
+            if key not in self.hidden:
+                self.sections[key].pack(fill="x")
+        self.tip.pack(pady=(0, 14))
+
+    def open_customize(self):
+        old = getattr(self, "customize_win", None)
+        if old is not None and old.winfo_exists():
+            old.lift()
+            return
+        win = self.customize_win = tk.Toplevel(self.root)
+        win.title("Customize dashboard")
+        win.configure(bg=BG, padx=16, pady=12)
+        win.transient(self.root)
+        win.resizable(False, False)
+
+        def changed():
+            self.apply_dashboard()
+            self.layout_key = None
+            self.relayout()
+            self.save_dashboard()
+
+        def heading(parent, text):
+            tk.Label(parent, text=text, bg=BG, fg=MUTED, font=(UI_FONT, 9, "bold")).pack(anchor="w", pady=(8, 2))
+
+        def check(parent, text, key):
+            var = tk.BooleanVar(win, value=key not in self.hidden)
+
+            def toggle():
+                self.hidden.discard(key) if var.get() else self.hidden.add(key)
+                changed()
+
+            box = tk.Checkbutton(parent, text=text, variable=var, command=toggle, bg=BG, fg=FG, selectcolor=INPUT,
+                                 activebackground=BG, activeforeground=FG, anchor="w")
+            box.var = var
+            return box
+
+        def move(key, step):
+            i = self.order.index(key)
+            j = max(0, min(len(self.order) - 1, i + step))
+            self.order[i], self.order[j] = self.order[j], self.order[i]
+            fill()
+            changed()
+
+        def reset():
+            self.order, self.hidden = list(SECTIONS), set()
+            self.card_widths, self.preview_h = {}, None
+            self.set_timer_size(None)
+            self.set_media_extra(0)
+            fill()
+            changed()
+
+        def fill():
+            for w in win.winfo_children():
+                w.destroy()
+            heading(win, "SECTIONS (show and order)")
+            for key in self.order:
+                line = tk.Frame(win, bg=BG)
+                line.pack(fill="x")
+                check(line, SECTIONS[key], key).pack(side="left")
+                self.btn(line, "▼", lambda k=key: move(k, 1), small=True).pack(side="right", padx=2)
+                self.btn(line, "▲", lambda k=key: move(k, -1), small=True).pack(side="right", padx=2)
+            heading(win, "DISPLAYS")
+            for m in self.mons:
+                check(win, self.display_name(m), f"display:{m.idx}").pack(anchor="w")
+            heading(win, "BUTTONS ON EACH DISPLAY")
+            grid = tk.Frame(win, bg=BG)
+            grid.pack(fill="x")
+            for n, name in enumerate(CARD_BUTTONS):
+                check(grid, name, f"button:{name}").grid(row=n // 2, column=n % 2, sticky="w", padx=(0, 16))
+            foot = tk.Frame(win, bg=BG)
+            foot.pack(fill="x", pady=(12, 0))
+            self.btn(foot, "Reset to default", reset, small=True).pack(side="left")
+            self.btn(foot, "Done", win.destroy, small=True, primary=True).pack(side="right")
+
+        fill()
+
+    def current_preview_height(self):
+        return max((p["ph"] for p in self.panels.values()), default=200)
+
+    def set_preview_height(self, height):
+        self.preview_h = max(90, min(700, int(height)))
+        for idx in self.panels:
+            self.fit_preview(idx)
+
+    def reset_display_sizes(self):
+        self.preview_h, self.card_widths = None, {}
+        self.build_panels()
+
+    def set_timer_size(self, size):
+        self.timer_size = None if size is None else max(30, min(300, int(size)))
+        auto = max(36, min(130, int(self.page_width / 7)))
+        self.digits.config(font=(DIGITS_FONT, -(self.timer_size or auto)))
+
+    def set_media_extra(self, extra):
+        self.media_extra = max(0, min(80, int(extra)))
+        self.media_seek.config(height=26 + self.media_extra // 2)
+        for button in self.media_buttons.pack_slaves():
+            button.pack_configure(ipady=self.media_extra // 2)
+
+    def fit_preview(self, idx, width=None):
+        """Scale a display's preview to the size of its card."""
+        p = self.panels.get(idx)
+        if not p:
+            return
+        width = width or p["frame"].winfo_width()
+        natural = self.pw * p["ratio"]
+        limit = self.preview_h or (600 if self.card_widths else natural)
+        room = width - 28 if self.preview_h or self.card_widths else min(width - 28, self.pw)
+        pw = max(120, int(min(room, limit / p["ratio"])))
+        ph = max(60, int(pw * p["ratio"]))
+        p["status"].config(wraplength=max(120, width - 28))
+        if (pw, ph) == (p["pw"], p["ph"]):
+            return
+        p.update(pw=pw, ph=ph, mode=None)
+        p["canvas"].config(width=pw, height=ph)
+        p["canvas"].coords(p["note"], pw // 2, ph // 2)
+        self._ptr_dirty = True
+
+    def card_resized(self, idx, width):
+        if self.drag.dragging is not None:
+            self.card_widths[idx] = width
+        self.fit_preview(idx, width)
+
     def build_panels(self):
         for w in self.panels_frame.winfo_children():
             w.destroy()
-        for c in range(8):
-            self.panels_frame.grid_columnconfigure(c, weight=0, uniform="")
         self.panels = {}
         self._ptr_dirty = True
         if len(self.mons) < 2:
             tk.Label(self.panels_frame, bg=BG, fg=BAD, font=(UI_FONT, 11), wraplength=max(200, self.page_width - 60),
                      justify="left",
                      text="Only one display was found. In Windows, press Win+P and choose Extend, then click Refresh."
-                     ).grid(row=0, column=0, columnspan=max(1, self.cols), padx=8, pady=4, sticky="w")
+                     ).pack(anchor="w", padx=8, pady=4)
         cols = max(1, self.cols)
-        for c in range(cols):
-            self.panels_frame.grid_columnconfigure(c, weight=1, uniform="panel")
         pw = self.pw
-        for n, m in enumerate(self.mons):
-            f = tk.Frame(self.panels_frame, bg=CARD, highlightthickness=2, highlightbackground=BORDER)
-            f.grid(row=1 + n // cols, column=n % cols, padx=8, pady=8, sticky="nsew")
+        for n, m in enumerate(self.shown_mons()):
+            if n % cols == 0:                        # one row of cards, with bars between them
+                row = tk.PanedWindow(self.panels_frame, orient="horizontal", bg=BG, bd=0, sashwidth=12,
+                                     sashrelief="flat", sashcursor="sb_h_double_arrow")
+                row.pack(fill="x", padx=10, pady=(8, 0))
+                self.drag.smooth_sashes(row)
+            f = tk.Frame(row, bg=CARD, highlightthickness=2, highlightbackground=BORDER)
+            share = max(260, (max(300, self.page_width) - 32 - 12 * (cols - 1)) // cols)
+            row.add(f, minsize=260, width=self.card_widths.get(m.idx, share), stretch="always")
+            f.bind("<Configure>", lambda e, i=m.idx: self.card_resized(i, e.width))
             hr = tk.Frame(f, bg=PANEL, padx=10, pady=4)
             hr.pack(fill="x")
             tk.Label(hr, text=self.display_name(m), bg=PANEL, fg=FG, font=(UI_FONT, 10, "bold")).pack(side="left")
@@ -3433,12 +3692,15 @@ class App:
             status.pack(fill="x", padx=10)
             r1 = tk.Frame(f, bg=CARD)
             r1.pack(fill="x", padx=10, pady=(8, 3))
+            first = []
             for text, cmd in (("Timer", lambda m=m: self.show(m, "timer")),
                               ("Black", lambda m=m: self.show(m, "black")),
                               ("Message", lambda m=m: self.show(m, "message")),
                               ("PowerPoint", lambda m=m: self.show_powerpoint(m)),
                               ("Media", lambda m=m: self.show_media(m))):
-                self.btn(r1, text, cmd, small=True).pack(side="left", padx=(0, 4), fill="x", expand=True)
+                if f"button:{text}" not in self.hidden:
+                    first.append(self.btn(r1, text, cmd, small=True))
+            wrap_buttons(r1, first)
             r2 = tk.Frame(f, bg=CARD)
             r2.pack(fill="x", padx=10, pady=(3, 12))
             mb = tk.Menubutton(r2, text="Copy of ▾", bg=BTN, fg=FG, activebackground=BTN_HOVER,
@@ -3449,15 +3711,18 @@ class App:
                 if s.idx != m.idx:
                     menu.add_command(label=self.display_name(s), command=lambda s=s, m=m: self.show(m, "mirror", s.idx))
             mb["menu"] = menu
-            mb.pack(side="left", padx=(0, 4), fill="x", expand=True)
+            second = [] if "button:Copy of" in self.hidden else [mb]
             for text, cmd in (("Show Current PPT", self.show_current_powerpoint),
                               ("Lyrics", lambda m=m: self.open_lyrics_library(m)),
                               ("Duplicate to…", lambda m=m: self.duplicate_to_multiple(m)),
                               ("Rename", lambda m=m: self.rename_display(m)),
                               ("Close", lambda m=m: self.close_display(m.idx))):
-                self.btn(r2, text, cmd, small=True, danger=(text == "Close")).pack(side="left", padx=4, fill="x", expand=True)
+                if f"button:{text}" not in self.hidden:
+                    second.append(self.btn(r2, text, cmd, small=True, danger=(text == "Close")))
+            wrap_buttons(r2, second)
             self.panels[m.idx] = dict(frame=f, canvas=cv, item=item, note=note, status=status, photo=None, pw=pw, ph=ph,
-                                      cur_ring=cur_ring, cur_poly=cur_poly, cur_vis=False)
+                                      cur_ring=cur_ring, cur_poly=cur_poly, cur_vis=False,
+                                      ratio=m.h / m.w)
 
     # ---------- saved lyrics library ----------
     def load_lyrics(self):
@@ -4953,7 +5218,7 @@ class App:
         self.media_total = tk.Label(srow, text="0:00", width=7, anchor="w", bg=CARD, fg=MUTED, font=(UI_FONT, 11))
         self.media_total.pack(side="left")
 
-        crow = tk.Frame(box, bg=CARD)
+        crow = self.media_buttons = tk.Frame(box, bg=CARD)
         crow.pack(pady=(8, 4))
         self.btn(crow, "↺  Restart", self.media_restart).pack(side="left", padx=4)
         self.btn(crow, "◀◀  10s", lambda: self.media_skip(-10)).pack(side="left", padx=4)
@@ -6261,6 +6526,7 @@ class App:
         draw()
 
     def quit(self):
+        self.save_dashboard()                        # remembers the sizes you dragged
         self.remote.stop()
         self.preview.stop()
         self.stop_alarm()
@@ -6271,7 +6537,43 @@ class App:
         self.root.destroy()
 
 
+def share_test_screens(app, proc, shown):
+    """Once a second, tell the camera window where the test screens are."""
+    if proc.poll() is not None:
+        return
+    try:
+        screens = []
+        for m in app.mons:
+            if not m.virtual:
+                continue
+            entry = dict(name=app.display_name(m), w=m.w, h=m.h, hwnd=m.hwnd if m.live else 0, image="")
+            src = app.ppt_cur_src
+            if app.ppt_ctl is not None and app.ppt_mon is not None and app.ppt_mon.idx == m.idx and src is not None:
+                path = DATA_DIR / f"test_slide_{m.idx}.png"      # the hidden slide show is only a picture
+                if shown.get(m.idx) is not src:
+                    src.save(path)
+                    shown[m.idx] = src
+                entry["image"] = str(path)
+            screens.append(entry)
+        temp = DATA_DIR / "test_screens.tmp"
+        temp.write_text(json.dumps(screens), encoding="utf-8")
+        os.replace(temp, DATA_DIR / "test_screens.json")
+    except Exception as e:
+        print("test screen share:", e)          # try again next time
+    app.root.after(1000, share_test_screens, app, proc, shown)
+
+
+def open_camera(app):
+    """The camera window runs as its own program, so neither window can freeze the other."""
+    program = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+    proc = subprocess.Popen(program + ["--camera", str(DATA_DIR)])
+    share_test_screens(app, proc, {})
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--camera"]:
+        import camera_qt
+        camera_qt.main(sys.argv[2], grab_hidden_window)
     try:
         App().root.mainloop()
     except BaseException:
