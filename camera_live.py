@@ -151,6 +151,8 @@ class Channel:
         # Buffer short Windows/WASAPI scheduling delays without unbounded latency.
         self.chunks = collections.deque(maxlen=32)
         self.alive = bool(name)
+        self.count, self.pick, self.trim = 0, (0, 1), None   # inputs, streamed pair (None: all), volume per input
+        self.input_levels = []
         if self.alive:
             threading.Thread(target=self.run, daemon=True).start()
 
@@ -158,6 +160,16 @@ class Channel:
         # Some Windows audio drivers return mono even when stereo was requested.
         # Normalize every source to two channels before the mixer combines it.
         data = numpy.asarray(data, dtype="float32")
+        if data.ndim == 2 and data.shape[1] >= 2:
+            self.count = data.shape[1]
+            if self.trim:
+                data = data * numpy.array((self.trim + [1.0] * self.count)[:self.count], dtype="float32")
+            self.input_levels = [max(-60.0, 20 * math.log10(float(p) + 1e-9))
+                                 for p in numpy.abs(data).max(axis=0)]
+            if self.pick is None:
+                data = data.sum(axis=1)             # every input mixed together
+            else:
+                data = data[:, [min(p, self.count - 1) for p in self.pick]]
         if data.ndim == 1:
             data = numpy.column_stack((data, data))
         elif data.ndim == 2 and data.shape[1] == 1:
@@ -201,7 +213,7 @@ class Channel:
                     device = matches[0]
             if device is not None:
                 try:
-                    with device.recorder(samplerate=48000, channels=2) as rec:
+                    with device.recorder(samplerate=48000, channels=max(2, device.channels)) as rec:
                         while self.alive:
                             data = rec.record(numframes=CHUNK)
                             if data is None or len(data) == 0:
@@ -244,6 +256,9 @@ class Mixer:
     """Adds the channels together at a steady pace and sends the result to FFmpeg."""
     def __init__(self):
         self.channels, self.sink, self.alive = {}, None, True
+        self.levels, self.heard, self.limit = [-60.0, -60.0], 0.0, 1.0   # the final mix
+        self.volume = 1.0                                                  # master fader
+        self.delay, self.backlog = 0, collections.deque()                  # delay is in 20 ms blocks
         threading.Thread(target=self.run, daemon=True).start()
 
     def run(self):
@@ -279,6 +294,18 @@ class Mixer:
                     elif len(part) > CHUNK:
                         part = part[:CHUNK]
                     total += part
+            # Limiter: turn down at once when the sum is too loud, then recover slowly.
+            total *= self.volume
+            peak = float(numpy.abs(total).max())
+            self.limit = min(0.97 / peak if peak > 0.97 else 1.0, self.limit + 0.01)
+            total *= self.limit
+            self.levels = [max(-60.0, 20 * math.log10(float(p) + 1e-9)) for p in numpy.abs(total).max(axis=0)]
+            if max(self.levels) > -50:
+                self.heard = time.monotonic()
+            self.backlog.append(total)
+            while len(self.backlog) > self.delay + 1:
+                self.backlog.popleft()
+            total = self.backlog[0] if len(self.backlog) > self.delay else numpy.zeros_like(total)
             sink = self.sink
             if sink:
                 try:

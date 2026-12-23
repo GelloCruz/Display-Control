@@ -1,3 +1,10 @@
+# 1.1.21
+
+- Audio Mixer: console-style channel strips, input names, master volume and limiter.
+- Input Monitor for Windows audio inputs.
+- Choose which mixer inputs to stream, with an audio delay setting.
+- No-audio warning and automatic reconnect for live streams.
+
 # 1.1.18
 
 - Improved Facebook Live microphone capture buffering and normalized mono/stereo capture before mixing.

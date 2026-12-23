@@ -2,13 +2,14 @@
 import json, socket, subprocess, sys, threading, time
 from pathlib import Path
 import camera_live as cl
+from audio_monitor import InputMonitor
 from PySide6.QtCore import Qt, QRectF, QPointF, QSizeF, QSettings, QTimer, QUrl
 from PySide6.QtGui import (QColor, QPen, QBrush, QPainter, QImage, QFont, QPainterPath, QShortcut,
                            QKeySequence, QPixmap, QDesktopServices, QPalette)
 from PySide6.QtMultimedia import QCamera, QMediaCaptureSession, QMediaDevices, QScreenCapture, QWindowCapture, QVideoFrame
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import (QApplication, QComboBox, QGraphicsRectItem, QGraphicsScene, QGraphicsView,
+from PySide6.QtWidgets import (QApplication, QComboBox, QGraphicsRectItem, QSpinBox, QGraphicsScene, QGraphicsView,
                                QHBoxLayout, QLabel, QVBoxLayout, QWidget, QCheckBox, QGraphicsPathItem,
                                QLineEdit, QListWidget, QMessageBox, QProgressBar, QPushButton, QSlider, QDialog, QFormLayout, QFrame, QMainWindow,
                                QDockWidget, QScrollArea, QMenu)
@@ -300,7 +301,7 @@ class Meter(QWidget):
                     top_db = min(level, high)
                     p.fillRect(QRectF(x, y(top_db), 7, y(low) - y(top_db)), QColor(lit))
         p.setFont(QFont("Segoe UI", 7))
-        p.setPen(self.palette().windowText().color())
+        p.setPen(QColor("#8a8f9c"))
         for db in range(0, -61, -6):
             p.drawText(QPointF(23, y(db) + 3), str(db))
 
@@ -317,11 +318,15 @@ class LoudChannel(cl.Channel):
 
 
 STRIP_STYLE = """
-QFrame#strip { border: 1px solid #3a3f4d; }
-QLabel#global { background: #1c357a; color: white; }
-QSlider::groove:vertical { width: 5px; background: #15161a; border-radius: 2px; }
-QSlider::add-page:vertical { background: #476bd7; border-radius: 2px; }
-QSlider::handle:vertical { background: white; height: 22px; margin: 0 -5px; border-radius: 5px; }
+QFrame#strip { background: #23252c; border: 1px solid #454a58; border-radius: 6px; }
+QFrame#strip QLabel { color: #e6e8ee; }
+QLabel#global { background: #1c357a; color: white; font-weight: bold; }
+QFrame#strip QPushButton { background: #353844; color: white; border-radius: 3px; padding: 4px; }
+QFrame#strip QPushButton:checked { background: #d32f2f; }
+QSlider::groove:vertical { width: 6px; background: #0c0d10; border-radius: 3px; }
+QSlider::add-page:vertical { background: #476bd7; border-radius: 3px; }
+QSlider::handle:vertical { background: #d9dbe0; border-top: 2px solid #222; height: 26px; margin: 0 -8px; border-radius: 3px; }
+QSlider::handle:vertical:disabled { background: #6b6e76; }
 """
 
 
@@ -419,7 +424,10 @@ class Studio(Window):
                         old.close()
                     old = self.mixer.channels[kind] = LoudChannel(name, kind == "spk", self.errors)
                 db = fader.value() + (boost.currentData() or 0)
-                old.gain = 0.0 if mute.isChecked() or fader.value() <= -60 else 10 ** (db / 20)
+                on = kind != "mic" or self.cfg.get("pcvol", "1") == "1"
+                for widget in (fader, mute, boost):
+                    widget.setEnabled(on)
+                old.gain = 1.0 if not on else 0.0 if mute.isChecked() or fader.value() <= -60 else 10 ** (db / 20)
                 readout.setText("-inf dB" if fader.value() <= -60 else f"{fader.value():+d} dB")
                 mute.setText("🔇" if mute.isChecked() else "🔊")
                 mute.setToolTip("Unmute" if mute.isChecked() else "Mute")
@@ -526,6 +534,65 @@ class Studio(Window):
         self.strips_layout.setParent(None)
         self.strips_layout.addStretch()
         mixer_in.addLayout(self.strips_layout)
+        console = self.strips_layout
+        console.takeAt(console.count() - 1)                     # the stretch goes back at the end
+        console.setSpacing(4)
+        self.trim_panel = QWidget()
+        self.trim_layout = QHBoxLayout(self.trim_panel)
+        self.trim_layout.setContentsMargins(0, 0, 0, 0)
+        master, column = self.make_strip("MASTER", "#c0392b")
+        self.master = Meter()
+        readout, fader = QLabel(alignment=Qt.AlignCenter), QSlider(Qt.Vertical)
+        fader.setRange(-60, 6)
+        def set_master(db):
+            self.mixer.volume = 0.0 if db <= -60 else 10 ** (db / 20)
+            self.cfg["masterdb"] = str(db)
+            readout.setText("off" if db <= -60 else f"{db:+d} dB")
+        fader.valueChanged.connect(set_master)
+        fader.setValue(int(self.cfg.get("masterdb") or 0))
+        set_master(fader.value())
+        middle = QHBoxLayout()
+        middle.addWidget(fader)
+        middle.addWidget(self.master)
+        column.addWidget(readout)
+        column.addLayout(middle, 1)
+        self.limit_light = QLabel("LIMIT", alignment=Qt.AlignCenter)
+        column.addWidget(self.limit_light)
+        console.addWidget(master)
+        console.addWidget(self.trim_panel)
+        self.trim_meters = []
+        options = QVBoxLayout()
+        console.insertLayout(0, options)              # first, so it is never scrolled out of view
+        console.addStretch()
+        self.monitor = InputMonitor(self, self.store)
+        monitor_button = QPushButton("Input Monitor")
+        monitor_button.clicked.connect(lambda: (self.monitor.show(), self.monitor.raise_()))
+        options.addWidget(monitor_button)
+        self.retry_at, self.tries = 0.0, 0
+        self.input_box, self.input_count = QComboBox(), None
+        self.input_box.activated.connect(lambda _: self.cfg.update(micpick=self.input_box.currentData()))
+        delay = QSpinBox()
+        delay.setRange(0, 2000)
+        delay.setSingleStep(20)
+        delay.setSuffix(" ms")
+        def set_delay(ms):
+            self.mixer.delay, self.cfg["delay"] = ms // 20, str(ms)
+        delay.valueChanged.connect(set_delay)
+        delay.setValue(int(self.cfg.get("delay") or 0))
+        pc = QCheckBox("Adjust mixer volume on this PC")
+        pc.setChecked(self.cfg.get("pcvol", "1") == "1")
+        self.trim_panel.setVisible(pc.isChecked())
+        def set_pc(on):
+            self.cfg["pcvol"] = "1" if on else ""
+            self.trim_panel.setVisible(on)
+            fader = self.faders["mic"][0]
+            fader.valueChanged.emit(fader.value())      # applies the gain again
+        pc.toggled.connect(set_pc)
+        options.addWidget(pc)
+        for text, widget in (("Mic/Aux inputs to stream", self.input_box), ("Audio delay", delay)):
+            options.addWidget(QLabel(text))
+            options.addWidget(widget)
+        options.addStretch()
 
         def move(item, target):
             if item.widget():
@@ -573,7 +640,7 @@ class Studio(Window):
 
     def default_sizes(self):
         mixer, sources, controls, lyrics = self.docks
-        self.host.resizeDocks([mixer, sources, controls], [240, 420, 320], Qt.Horizontal)
+        self.host.resizeDocks([mixer, sources, controls], [560, 300, 260], Qt.Horizontal)
         self.host.resizeDocks([mixer], [300], Qt.Vertical)
         self.host.resizeDocks([lyrics], [320], Qt.Horizontal)
 
@@ -751,14 +818,70 @@ class Studio(Window):
         if self.output and self.output.isVisible():
             self.output.setPixmap(QPixmap.fromImage(image).scaled(self.output.size(), Qt.KeepAspectRatio))
 
-    def start(self, live):
+    def make_strip(self, title, color):
+        panel = QFrame(objectName="strip")
+        panel.setFixedWidth(84)
+        panel.setStyleSheet(STRIP_STYLE)
+        column = QVBoxLayout(panel)
+        column.setContentsMargins(3, 0, 3, 3)
+        head = QLabel(title, alignment=Qt.AlignCenter)
+        head.setStyleSheet(f"background:{color}; color:white; font-weight:bold; padding:3px")
+        column.addWidget(head)
+        return panel, column
+
+    def build_trims(self, device, count):
+        """One channel strip (fader, meter, mute) for each input of the mixer."""
+        while self.trim_layout.count():
+            self.trim_layout.takeAt(0).widget().deleteLater()
+        saved = [int(v) for v in self.cfg.get("trims", "").split(",") if v]
+        muted = self.cfg.get("trimmutes", "").split(",")
+        self.trims, self.trim_mutes, self.trim_meters = [], [], []
+        names = self.cfg.setdefault("inputnames", {}).setdefault(device, {})
+        def store(_=None):
+            self.cfg["trims"] = ",".join(str(f.value()) for f in self.trims)
+            self.cfg["trimmutes"] = ",".join("1" if m.isChecked() else "" for m in self.trim_mutes)
+        for i in range(count):
+            panel, column = self.make_strip(f"IN {i + 1}", "#1c357a")
+            name = QLineEdit(names.get(str(i), ""))
+            name.setPlaceholderText("Name")
+            name.setMaxLength(14)
+            name.setAlignment(Qt.AlignCenter)
+            name.setToolTip("Type a name, for example Mic 1 or Guitar")
+            name.textChanged.connect(lambda text, i=i: names.__setitem__(str(i), text))
+            column.addWidget(name)
+            readout, fader, meter = QLabel(alignment=Qt.AlignCenter), QSlider(Qt.Vertical), Meter()
+            fader.setRange(-60, 12)
+            fader.setValue(saved[i] if i < len(saved) else 0)
+            mute = QPushButton("MUTE")
+            mute.setCheckable(True)
+            mute.setChecked(i < len(muted) and muted[i] == "1")
+            def show(db, readout=readout):
+                readout.setText("off" if db <= -60 else f"{db:+d} dB")
+            show(fader.value())
+            fader.valueChanged.connect(show)
+            fader.valueChanged.connect(store)
+            mute.toggled.connect(store)
+            middle = QHBoxLayout()
+            middle.addWidget(fader)
+            middle.addWidget(meter)
+            column.addWidget(readout)
+            column.addLayout(middle, 1)
+            column.addWidget(mute)
+            self.trim_layout.addWidget(panel)
+            self.trims.append(fader)
+            self.trim_mutes.append(mute)
+            self.trim_meters.append(meter)
+
+    def start(self, live, retry=False):
         if self.proc:
             return
+        if not retry:
+            self.retry_at, self.tries = 0.0, 0
         key = self.key.text().strip()
         if live and not key:
             self.status.setText("Paste the stream key from Facebook Live Producer.")
             return
-        if live and QMessageBox.question(self, "Go live", "Start sending to Facebook?") != QMessageBox.Yes:
+        if live and not retry and QMessageBox.question(self, "Go live", "Start sending to Facebook?") != QMessageBox.Yes:
             return
         self.cfg.update(keep=self.keep.isChecked(), aspect=self.store.value("aspect", "16:9"))
         self.size = cl.output_size(self.cfg["size"], self.cfg["aspect"])
@@ -806,6 +929,7 @@ class Studio(Window):
             self.errors.append(text.replace(key, "<key>") if key else text)
 
     def stop(self):
+        self.retry_at = 0.0                        # Stop also cancels a waiting reconnect
         proc, self.proc = self.proc, None
         if not proc:
             return
@@ -844,17 +968,60 @@ class Studio(Window):
             if channel:
                 meter.set_levels(channel.levels)
                 channel.levels = [max(-60, v - 4) for v in channel.levels]
+        self.master.set_levels(self.mixer.levels)
+        mic = self.mixer.channels.get("mic")
+        if mic and mic.count:
+            if (mic.name, mic.count) != self.input_count:
+                self.input_count = (mic.name, mic.count)
+                self.input_box.clear()
+                for i in range(0, mic.count - 1, 2):
+                    self.input_box.addItem(f"Inputs {i + 1} + {i + 2}", f"{i},{i + 1}")
+                for i in range(mic.count):
+                    self.input_box.addItem(f"Input {i + 1} only", f"{i},{i}")
+                if mic.count > 2:
+                    self.input_box.addItem("All inputs mixed", "all")
+                self.build_trims(mic.name, mic.count)
+                wanted = self.cfg.get("micpick") or ("all" if mic.count > 2 else "0,1")
+                self.input_box.setCurrentIndex(max(0, self.input_box.findData(wanted)))
+            chosen = self.input_box.currentData()
+            mic.pick = None if chosen == "all" else tuple(int(n) for n in chosen.split(","))
+            mic.trim = [0.0 if m.isChecked() or f.value() <= -60 else 10 ** (f.value() / 20)
+                        for f, m in zip(self.trims, self.trim_mutes)] \
+                if self.cfg.get("pcvol", "1") == "1" else None
+        levels = mic.input_levels if mic else []
+        for i, meter in enumerate(self.trim_meters):
+            meter.set_levels([levels[i] if i < len(levels) else -60.0] * 2)
+        if mic:
+            mic.input_levels = [max(-60.0, v - 4) for v in levels]      # fall back when sound stops
+        self.limit_light.setStyleSheet("background:#d32f2f; color:white" if self.mixer.limit < 0.99
+                                       else "color:#666")
+        if self.retry_at and time.monotonic() >= self.retry_at:
+            self.retry_at = 0.0
+            self.start(True, retry=True)
+        quiet = bool(self.proc) and time.monotonic() - max(self.since, self.mixer.heard) > 10
+        self.status.setStyleSheet("background:#d32f2f; color:white; padding:4px" if quiet else "")
         if self.proc:
             if self.proc.poll() is not None:
+                # Retry a live that had been running; a bad key fails at once and is not retried.
+                ran = time.monotonic() - self.since
+                if ran > 60:
+                    self.tries = 0
+                again = self.mode == "LIVE" and (ran > 30 or self.tries > 0) and self.tries < 5
                 self.stop()
                 self.status.setText("Stopped: " + " ".join(self.errors[-3:]))
+                if again:
+                    self.tries += 1
+                    self.retry_at = time.monotonic() + 5 * self.tries
+                    self.status.setText(f"Connection lost. Reconnecting, try {self.tries} of 5. Press Stop to cancel.")
             else:
-                self.status.setText(f"{self.mode} {cl.clock(time.monotonic() - self.since)}")
+                self.status.setText(f"{self.mode} {cl.clock(time.monotonic() - self.since)}"
+                                    + ("\nNO AUDIO for 10 seconds. Check Mic/Aux and your mixer." if quiet else ""))
 
     def closeEvent(self, e):
         if self.proc and QMessageBox.question(self, "Camera & Live", "Stop recording / live?") != QMessageBox.Yes:
             e.ignore()
             return
+        self.monitor.close()
         self.stop()
         self.save()
         self.store.setValue("docks", self.host.saveState())
