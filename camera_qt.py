@@ -358,7 +358,7 @@ class Studio(Window):
             side.addWidget(box)
             return box
         try:
-            mics = cl.list_devices()[1]
+            mics = cl.microphones()
         except Exception:
             mics = []
         try:
@@ -419,7 +419,7 @@ class Studio(Window):
                 old = self.mixer.channels.get(kind)
                 name = box.currentText()
                 name = "" if name == "(off)" else name
-                if not old or old.name != name:
+                if not old or old.name != name or (name and not old.alive):
                     if old:
                         old.close()
                     old = self.mixer.channels[kind] = LoudChannel(name, kind == "spk", self.errors)
@@ -748,9 +748,10 @@ class Studio(Window):
 
     def save(self):
         try:
-            self.cfg.update(keep=self.keep.isChecked(), mic=self.pickers["mic"].currentText(),
-                            speaker=self.pickers["spk"].currentText(),
-                            micboost=self.faders["mic"][2].currentData())
+            self.cfg.update(keep=self.keep.isChecked(), micboost=self.faders["mic"][2].currentData())
+            for kind, key in (("mic", "mic"), ("spk", "speaker")):
+                if self.pickers[kind].count() > 1:     # an empty device list must not erase the choice
+                    self.cfg[key] = self.pickers[kind].currentText()
             for kind, (fader, mute, _boost) in self.faders.items():
                 self.cfg[kind + "db"], self.cfg[kind + "mute"] = str(fader.value()), "1" if mute.isChecked() else ""
             (self.data / "camera_settings.json").write_text(json.dumps(self.cfg), encoding="utf-8")
@@ -767,6 +768,8 @@ class Studio(Window):
             return
         def fill(box, items):
             old = box.currentText()
+            if box.count() == 1:            # no device was found before: go back to the saved one
+                old = self.cfg["mic" if box is self.pickers.get("mic") else "speaker"] or old
             box.blockSignals(True)
             box.clear()
             box.addItems(items)
@@ -779,7 +782,7 @@ class Studio(Window):
         fill(self.screen_box, ["(none)"] + list(self.sources))
         self.set_screen(self.screen_box.currentIndex())
         fill(self.out, ["(none)"] + [x.name() for x in self.screens])
-        for kind, finder in (("mic", lambda: cl.list_devices()[1]), ("spk", cl.speakers)):
+        for kind, finder in (("mic", cl.microphones), ("spk", cl.speakers)):
             try:
                 fill(self.pickers[kind], ["(off)"] + finder())
                 self.pickers[kind].currentIndexChanged.emit(self.pickers[kind].currentIndex())
@@ -962,6 +965,29 @@ class Studio(Window):
         button.setText(text)
         button.setStyleSheet("background:#d32f2f; color:white; padding:4px" if red else "")
 
+    def reconnect_sound(self):
+        """A device that stopped (unplugged, driver change) is opened again every 3 seconds."""
+        if time.monotonic() < getattr(self, "sound_retry", 0):
+            return
+        self.sound_retry = time.monotonic() + 3
+        for kind, box in self.pickers.items():
+            channel = self.mixer.channels.get(kind)
+            if channel and channel.name and not channel.alive:
+                box.currentIndexChanged.emit(box.currentIndex())    # makes a new channel
+
+    def sound_problem(self):
+        mic = self.mixer.channels.get("mic")
+        fader, mute, _boost = self.faders["mic"]
+        if not mic or not mic.name:
+            return "Mic/Aux is OFF. Choose your microphone."
+        if not mic.alive:
+            return "The microphone stopped. Reconnecting, check its cable."
+        if self.mixer.volume == 0:
+            return "The MASTER fader is all the way down."
+        if self.cfg.get("pcvol", "1") == "1" and (mute.isChecked() or fader.value() <= -60):
+            return "Mic/Aux is muted or turned all the way down."
+        return "Check the mic, mixer volume and cable."
+
     def tick(self):
         for kind, meter in self.meters:
             channel = self.mixer.channels.get(kind)
@@ -969,6 +995,7 @@ class Studio(Window):
                 meter.set_levels(channel.levels)
                 channel.levels = [max(-60, v - 4) for v in channel.levels]
         self.master.set_levels(self.mixer.levels)
+        self.reconnect_sound()
         mic = self.mixer.channels.get("mic")
         if mic and mic.count:
             if (mic.name, mic.count) != self.input_count:
@@ -1015,7 +1042,9 @@ class Studio(Window):
                     self.status.setText(f"Connection lost. Reconnecting, try {self.tries} of 5. Press Stop to cancel.")
             else:
                 self.status.setText(f"{self.mode} {cl.clock(time.monotonic() - self.since)}"
-                                    + ("\nNO AUDIO for 10 seconds. Check Mic/Aux and your mixer." if quiet else ""))
+                                    + ("\nMic/Aux is OFF. Choose your microphone in the mixer."
+                                       if self.pickers["mic"].currentText() == "(off)" else "")
+                                    + ("\nNO AUDIO for 10 seconds. " + self.sound_problem() if quiet else ""))
 
     def closeEvent(self, e):
         if self.proc and QMessageBox.question(self, "Camera & Live", "Stop recording / live?") != QMessageBox.Yes:

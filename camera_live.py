@@ -143,6 +143,22 @@ def speakers():
     return result[0]
 
 
+def microphones():
+    """Recording devices, listed the same way as Input Monitor. DirectShow names if that fails."""
+    result = []
+    def work():
+        try:
+            import soundcard                      # first: it fails if COM was already started
+            com_init()
+            result.extend(m.name for m in soundcard.all_microphones(include_loopback=False))
+        except Exception:
+            pass
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(10)
+    return list(result) or list_devices()[1]
+
+
 class Channel:
     """Reads one sound device all the time. Microphones go through FFmpeg, desktop audio through soundcard."""
     def __init__(self, name, loopback, errors):
