@@ -1,3 +1,13 @@
+﻿# 1.1.24
+
+- Modern Navigation: improved access to dashboard sections and application controls.
+- PowerPoint Remote: added Main + Slide Cards presentation layout.
+- PowerPoint Remote: responsive slide thumbnail grid with five cards per row by default.
+- PowerPoint Remote: fixed preview initialization and layout panel errors.
+- Timer: improved background rendering and fixed timer display flickering.
+- Improved application stability and interface consistency.
+- Updated release and installer configuration.
+
 # 1.1.21
 
 - Audio Mixer: console-style channel strips, input names, master volume and limiter.

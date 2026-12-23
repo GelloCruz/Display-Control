@@ -1,9 +1,10 @@
 """Camera & Live window (Qt): GPU preview, screen overlay, lyrics, audio, recording and Facebook Live."""
 import json, socket, subprocess, sys, threading, time
+from string import Template
 from pathlib import Path
 import camera_live as cl
 from audio_monitor import InputMonitor
-from PySide6.QtCore import Qt, QRectF, QPointF, QSizeF, QSettings, QTimer, QUrl
+from PySide6.QtCore import Qt, QEvent, QSize, QRect, QRectF, QPointF, QSizeF, QSettings, QTimer, QUrl
 from PySide6.QtGui import (QColor, QPen, QBrush, QPainter, QImage, QFont, QPainterPath, QShortcut,
                            QKeySequence, QPixmap, QDesktopServices, QPalette)
 from PySide6.QtMultimedia import QCamera, QMediaCaptureSession, QMediaDevices, QScreenCapture, QWindowCapture, QVideoFrame
@@ -12,7 +13,7 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (QApplication, QComboBox, QGraphicsRectItem, QSpinBox, QGraphicsScene, QGraphicsView,
                                QHBoxLayout, QLabel, QVBoxLayout, QWidget, QCheckBox, QGraphicsPathItem,
                                QLineEdit, QListWidget, QMessageBox, QProgressBar, QPushButton, QSlider, QDialog, QFormLayout, QFrame, QMainWindow,
-                               QDockWidget, QScrollArea, QMenu)
+                               QDockWidget, QGridLayout, QToolButton, QScrollArea, QMenu, QListWidgetItem, QSizePolicy)
 
 ASPECTS = {"16:9": (1280, 720), "4:3": (960, 720), "1:1": (720, 720), "9:16": (405, 720)}
 HANDLE = 28
@@ -131,7 +132,7 @@ class Window(QWidget):
         self.view.setViewport(QOpenGLWidget())              # drawn by the graphics card
         self.view.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
         self.view.setRenderHint(QPainter.SmoothPixmapTransform)
-        self.view.setBackgroundBrush(QColor("#111318"))
+        self.view.setBackgroundBrush(QColor(C["PANEL"]))
 
         self.frame = QGraphicsRectItem()                    # the output picture
         self.frame.setBrush(QBrush(Qt.black))
@@ -282,7 +283,7 @@ class Meter(QWidget):
     def __init__(self):
         super().__init__()
         self.levels = [-60.0, -60.0]
-        self.setMinimumSize(44, 125)
+        self.setMinimumSize(44, 70)
         self.setFixedWidth(44)
 
     def set_levels(self, levels):
@@ -301,8 +302,8 @@ class Meter(QWidget):
                     top_db = min(level, high)
                     p.fillRect(QRectF(x, y(top_db), 7, y(low) - y(top_db)), QColor(lit))
         p.setFont(QFont("Segoe UI", 7))
-        p.setPen(QColor("#8a8f9c"))
-        for db in range(0, -61, -6):
+        p.setPen(QColor(C["MUTED"]))
+        for db in range(0, -61, -6 if height >= 110 else -12 if height >= 60 else -30):
             p.drawText(QPointF(23, y(db) + 3), str(db))
 
 
@@ -317,17 +318,87 @@ class LoudChannel(cl.Channel):
                 self.levels = [min(v, -0.3) for v in self.levels]
 
 
+# Replaced by the app's active theme in main(); these are the Dark values.
+C = dict(BG="#1c1d21", CARD="#272a31", FG="#e6e7ea", MUTED="#b0b5c0", ACCENT="#3864c8", ACCENT_TXT="#8fb0ff",
+         BTN="#3b3f4a", BTN_HOVER="#4a4f5c", INPUT="#191a1e", BORDER="#40444f", ON_ACCENT="#ffffff", PANEL="#20222a")
+
+
+def themed(text):
+    return Template(text).substitute(C)
+
+
 STRIP_STYLE = """
-QFrame#strip { background: #23252c; border: 1px solid #454a58; border-radius: 6px; }
-QFrame#strip QLabel { color: #e6e8ee; }
-QLabel#global { background: #1c357a; color: white; font-weight: bold; }
-QFrame#strip QPushButton { background: #353844; color: white; border-radius: 3px; padding: 4px; }
+QFrame#strip { background: $PANEL; border: 1px solid $BORDER; border-radius: 8px; }
+QFrame#strip QLabel { color: $FG; }
+QFrame#strip QLabel#global { background: $ACCENT; color: $ON_ACCENT; font-weight: bold; }
+QFrame#strip QPushButton { background: $BTN; color: $FG; border-radius: 4px; padding: 4px; }
 QFrame#strip QPushButton:checked { background: #d32f2f; }
-QSlider::groove:vertical { width: 6px; background: #0c0d10; border-radius: 3px; }
-QSlider::add-page:vertical { background: #476bd7; border-radius: 3px; }
-QSlider::handle:vertical { background: #d9dbe0; border-top: 2px solid #222; height: 26px; margin: 0 -8px; border-radius: 3px; }
+QSlider::groove:vertical { width: 4px; background: $INPUT; border-radius: 2px; }
+QSlider::add-page:vertical { background: $ACCENT; border-radius: 2px; }
+QSlider::handle:vertical { background: $FG; border-top: 2px solid $MUTED; height: 28px; margin: 0 -9px; border-radius: 3px; }
 QSlider::handle:vertical:disabled { background: #6b6e76; }
 """
+
+
+THEME = """
+QWidget { font-family: "Segoe UI"; }
+Studio { background: $BG; }
+QMainWindow { background: $BG; }
+QMainWindow::separator { background: $BG; width: 6px; height: 6px; }
+QDockWidget { color: $FG; font-weight: 600; }
+QDockWidget::title { background: $PANEL; padding: 8px 10px; border-top-left-radius: 8px; border-top-right-radius: 8px; }
+QDockWidget QScrollArea, QDockWidget QScrollArea > QWidget > QWidget { background: $CARD; }
+QPushButton, QToolButton { background: $BTN; border: 1px solid $BORDER; border-radius: 6px; padding: 6px 12px; }
+QPushButton:hover, QToolButton:hover { border-color: $ACCENT; }
+QToolButton:checked { background: $ACCENT; color: $ON_ACCENT; }
+QComboBox, QLineEdit, QSpinBox, QListWidget { background: $INPUT; border: 1px solid $BORDER; border-radius: 6px; padding: 5px; }
+"""
+
+
+class Switch(QCheckBox):
+    """A check box drawn as an on/off switch."""
+    def sizeHint(self):
+        return QSize(self.fontMetrics().horizontalAdvance(self.text()) + 52, 28)
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QColor(C["FG"]))
+        p.drawText(self.rect().adjusted(0, 0, -44, 0), Qt.AlignVCenter | Qt.AlignLeft, self.text())
+        x, y = self.width() - 38, (self.height() - 18) / 2
+        p.setPen(QPen(QColor(C["ACCENT_TXT"]), 1) if self.hasFocus() else Qt.NoPen)
+        p.setBrush(QColor(C["ACCENT"] if self.isChecked() else C["BORDER"]))
+        p.drawRoundedRect(QRectF(x, y, 36, 18), 9, 9)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(C["ON_ACCENT"] if self.isChecked() else "white"))
+        p.drawEllipse(QRectF(x + (20 if self.isChecked() else 2), y + 2, 14, 14))
+
+
+class Thumb(QLabel):
+    """A screen picture that shrinks and grows with its card."""
+    shot = None
+    def setPixmap(self, shot):
+        self.shot = shot
+        self.setText("")
+        self.update()
+
+    def setText(self, text):
+        if text:
+            self.shot = None
+        super().setText(text)
+
+    def paintEvent(self, e):
+        if not self.shot:
+            return super().paintEvent(e)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.fillRect(self.rect(), Qt.black)
+        size = self.shot.size().scaled(self.size(), Qt.KeepAspectRatio)
+        p.drawPixmap(QRect((self.width() - size.width()) // 2, (self.height() - size.height()) // 2,
+                           size.width(), size.height()), self.shot)
 
 
 class Studio(Window):
@@ -337,6 +408,7 @@ class Studio(Window):
         self.data, self.grab = data, grab
         super().__init__()
         self.setWindowTitle("Camera & Live")
+        self.setStyleSheet(themed(THEME))
         self.proc, self.latest, self.errors = None, b"", []
         try:                                        # same settings as the old window
             saved = json.loads((data / "camera_settings.json").read_text(encoding="utf-8"))
@@ -377,8 +449,9 @@ class Studio(Window):
         self.strips_layout = strips
         for kind, title, names in (("spk", "Desktop Audio", outs), ("mic", "Mic/Aux", mics)):
             panel = QFrame(objectName="strip")
-            panel.setFixedWidth(104)
-            panel.setStyleSheet(STRIP_STYLE)
+            panel.setMinimumWidth(96)
+            panel.setMaximumWidth(104)
+            panel.setStyleSheet(themed(STRIP_STYLE))
             column, middle = QVBoxLayout(panel), QHBoxLayout()
             column.setContentsMargins(3, 0, 3, 3)
             column.setSpacing(2)
@@ -444,6 +517,15 @@ class Studio(Window):
         except Exception:
             songs = []
         self.songs = songs
+        search, results = QLineEdit(), QListWidget()
+        search.setPlaceholderText("🔍  Search saved lyrics (title or words)")
+        search.setClearButtonEnabled(True)
+        search.setStyleSheet(themed("QLineEdit{padding:7px 9px;border:1px solid $BORDER;border-radius:6px;"
+                                    "background:$INPUT}QLineEdit:focus{border-color:$ACCENT}"))
+        results.setMaximumHeight(130)
+        results.hide()
+        side.addWidget(search)
+        side.addWidget(results)
         song = pick("Lyrics", [str(x.get("title", "Song")) for x in songs], "")
         self.lines = QListWidget()
         side.addWidget(self.lines, 1)
@@ -457,6 +539,33 @@ class Studio(Window):
                 self.lines.addItems([t.strip() for t in str(self.songs[i].get("lyrics", "")).splitlines() if t.strip()])
             self.show_line(-1)
         song.currentIndexChanged.connect(load)
+        def find(text):
+            words = text.casefold().split()
+            results.clear()
+            results.setVisible(bool(words))
+            if not words:
+                return
+            found = []
+            for i, x in enumerate(self.songs):
+                title = str(x.get("title", "Song"))
+                everything = f"{title} {x.get('folder', '')} {x.get('lyrics', '')}".casefold()
+                if all(w in everything for w in words):
+                    found.append((not all(w in title.casefold() for w in words), i, title))
+            for _, i, title in sorted(found):          # title matches first
+                item = QListWidgetItem(title, results)
+                item.setData(Qt.UserRole, i)
+            if not found:
+                results.addItem("No matching songs")
+        def choose(item):
+            i = item.data(Qt.UserRole) if item else None
+            if i is None:
+                return
+            song.setCurrentIndex(i)
+            search.clear()
+            self.lines.setFocus()
+        search.textChanged.connect(find)
+        search.returnPressed.connect(lambda: choose(results.item(0)))
+        results.itemClicked.connect(choose)
         self.lines.currentRowChanged.connect(self.show_line)
         step = lambda d: self.lines.setCurrentRow(max(0, min(self.lines.count() - 1, self.lines.currentRow() + d)))
         nav = QHBoxLayout()
@@ -480,7 +589,7 @@ class Studio(Window):
         self.key = QLineEdit()
         self.key.setEchoMode(QLineEdit.Password)
         self.key.setPlaceholderText("Facebook stream key")
-        self.keep = QCheckBox("Record while live")
+        self.keep = Switch("Record while live")
         self.keep.setChecked(bool(self.cfg["keep"]))
         for widget in (self.server, self.key, self.keep):
             side.addWidget(widget)
@@ -513,6 +622,8 @@ class Studio(Window):
         bar, row = outer.takeAt(0).layout(), outer.takeAt(0).layout()
         host = self.host = QMainWindow()
         host.setWindowFlags(Qt.Widget)
+        self.view.setStyleSheet("QGraphicsView { border: 2px solid #e5484d; border-radius: 4px; }")
+        self.view.setMinimumSize(420, 260)
         host.setCentralWidget(self.view)
         def dock(name, area):
             d = QDockWidget(name, host)
@@ -526,11 +637,14 @@ class Studio(Window):
             d.setWidget(scroll)
             host.addDockWidget(area, d)
             return d, layout
-        mixer, mixer_in = dock("Audio Mixer", Qt.BottomDockWidgetArea)
+        screens, screens_in = dock("Screens", Qt.LeftDockWidgetArea)
         sources, sources_in = dock("Sources", Qt.BottomDockWidgetArea)
         controls, controls_in = dock("Controls", Qt.BottomDockWidgetArea)
-        lyrics, lyrics_in = dock("Lyrics", Qt.RightDockWidgetArea)
-        self.docks = [mixer, sources, controls, lyrics]
+        lyrics, lyrics_in = dock("Lyrics", Qt.BottomDockWidgetArea)
+        mixer, mixer_in = dock("Audio Mixer", Qt.BottomDockWidgetArea)
+        host.tabifyDockWidget(controls, lyrics)        # drag a tab out to separate them
+        controls.raise_()
+        self.docks = [mixer, sources, controls, lyrics, screens]
         self.strips_layout.setParent(None)
         self.strips_layout.addStretch()
         mixer_in.addLayout(self.strips_layout)
@@ -538,6 +652,7 @@ class Studio(Window):
         console.takeAt(console.count() - 1)                     # the stretch goes back at the end
         console.setSpacing(4)
         self.trim_panel = QWidget()
+        self.trim_panel.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
         self.trim_layout = QHBoxLayout(self.trim_panel)
         self.trim_layout.setContentsMargins(0, 0, 0, 0)
         master, column = self.make_strip("MASTER", "#c0392b")
@@ -579,7 +694,7 @@ class Studio(Window):
             self.mixer.delay, self.cfg["delay"] = ms // 20, str(ms)
         delay.valueChanged.connect(set_delay)
         delay.setValue(int(self.cfg.get("delay") or 0))
-        pc = QCheckBox("Adjust mixer volume on this PC")
+        pc = Switch("Adjust PC volume")
         pc.setChecked(self.cfg.get("pcvol", "1") == "1")
         self.trim_panel.setVisible(pc.isChecked())
         def set_pc(on):
@@ -630,19 +745,176 @@ class Studio(Window):
         menu.addAction("Reset layout", lambda: (lock.setChecked(False), host.restoreState(self.default_state),
                                                 self.default_sizes()))
         panels.setMenu(menu)
-        outer.addWidget(panels, 0, Qt.AlignLeft)
+        show_screens = QToolButton()
+        show_screens.setDefaultAction(screens.toggleViewAction())
+        top = QHBoxLayout()
+        for button in (panels, show_screens):
+            button.setCursor(Qt.PointingHandCursor)
+            top.addWidget(button)
+        top.addStretch()
+        outer.addLayout(top)
+        self.build_strip(screens_in)
         outer.addWidget(host, 1)
+        self.make_responsive()
         self.default_sizes()
         self.default_state = host.saveState()
-        if self.store.contains("docks"):
-            host.restoreState(self.store.value("docks"))
+        if self.store.contains("docks_v2"):
+            host.restoreState(self.store.value("docks_v2"))
         lock.setChecked(bool(int(self.store.value("locked", 0))))
 
+    # ----- panels that follow their own size -----
+    def make_responsive(self):
+        """Fit the contents to each panel's width, instead of cutting them off at the edge."""
+        mixer, sources, controls, lyrics, screens = self.docks
+        for d, narrowest in ((sources, 188), (controls, 210), (lyrics, 210), (screens, 180)):
+            d.setMinimumWidth(narrowest)            # stops dragging before anything gets unreadable
+            d.widget().setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            body = d.widget().widget()
+            for box in body.findChildren(QComboBox):    # long device names no longer force a width
+                box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                box.setMinimumContentsLength(1)
+                box.setMinimumWidth(0)
+                box.view().setMinimumWidth(240)         # the open list stays readable
+                box.currentTextChanged.connect(box.setToolTip)
+                box.setToolTip(box.currentText())
+            for edit in body.findChildren(QLineEdit):
+                edit.setMinimumWidth(0)
+            for label in body.findChildren(QLabel):
+                if not isinstance(label, Thumb):
+                    label.setWordWrap(True)
+            for button in body.findChildren(QPushButton):
+                button.setMinimumWidth(0)
+                button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        screens.widget().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Resize and watched is self.docks[4].widget():
+            self.arrange_cards()                        # right away, while the bar is being dragged
+        return super().eventFilter(watched, event)
+
+    # ----- live screens strip: every display inside this window -----
+    def build_strip(self, outer):
+        self.strip = QWidget()
+        self.cards_grid = QGridLayout(self.strip)
+        self.cards_grid.setContentsMargins(2, 2, 2, 2)
+        self.cards_grid.setSpacing(8)
+        self.cards_grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        outer.addWidget(self.strip)
+        outer.addStretch()
+        self.cards, self.armed = {}, None
+        QTimer(self, timeout=self.update_strip, interval=1200).start()
+
+    def arrange_cards(self):
+        """As many columns as the panel is wide, with each card sized to fill its column."""
+        scroll = self.docks[4].widget()
+        # room left beside the scroll bar, so the size does not jump when the bar appears
+        room = scroll.width() - scroll.verticalScrollBar().sizeHint().width() - 12
+        columns = max(1, (room + 8) // 224)
+        width = max(140, min(320, (room - 8 * (columns - 1)) // columns))
+        for i, (card, _title, picture, _button) in enumerate(self.cards.values()):
+            card.setFixedWidth(width)
+            picture.setFixedHeight((width - 20) * 9 // 16)
+            self.cards_grid.addWidget(card, i // columns, i % columns)
+
+    def all_screens(self):
+        found = {s.name(): s for s in QApplication.screens()}
+        found.update({"Test: " + t["name"]: t for t in self.test_screens()})
+        return found
+
+    def make_card(self, key):
+        card = QFrame(objectName="card")
+        column = QVBoxLayout(card)
+        column.setContentsMargins(8, 8, 8, 8)
+        title, picture, button = QLabel(), Thumb(alignment=Qt.AlignCenter), QPushButton()
+        title.setWordWrap(True)
+        button.setMinimumWidth(0)
+        button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        picture.setStyleSheet("background:black")
+        button.setCursor(Qt.PointingHandCursor)
+        button.clicked.connect(lambda: self.live_screen(key))
+        for widget in (title, picture, button):
+            column.addWidget(widget)
+        return card, title, picture, button
+
+    def update_strip(self):
+        if not self.strip.isVisible() or self.isMinimized():
+            return
+        found = self.all_screens()                    # follows displays plugged in or test mode changes
+        for key in [k for k in self.cards if k not in found]:
+            self.cards.pop(key)[0].deleteLater()
+        if self.armed and time.monotonic() > self.armed[1]:
+            self.armed = None
+        for key, source in found.items():
+            if key not in self.cards:
+                self.cards[key] = self.make_card(key)
+            card, title, picture, button = self.cards[key]
+            shot = QPixmap()
+            if isinstance(source, dict):
+                label = key[6:] + "  ·  TEST"
+                if source.get("image"):
+                    shot = QPixmap(source["image"])
+                elif source.get("hwnd") and self.grab:
+                    image = self.grab(source["hwnd"], source["w"], source["h"])
+                    if image:
+                        shot = QPixmap.fromImage(QImage(image.convert("RGBX").tobytes(), image.width,
+                                                        image.height, QImage.Format_RGBX8888).copy())
+            else:
+                main = source == QApplication.primaryScreen()
+                label = key.replace("\\\\.\\", "") + ("  ·  MAIN" if main else "")
+                shot = source.grabWindow(0)
+            if shot.isNull():
+                picture.setText("Nothing shown yet")
+            else:
+                picture.setPixmap(shot.scaled(640, 360, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            pinned = self.screen_box.currentText() == key
+            on_air = pinned and self.proc and self.mode == "LIVE"
+            armed = bool(self.armed) and self.armed[0] == key
+            title.setText(("● ON AIR  " if on_air else "📌 PINNED  " if pinned else "") + label)
+            title.setStyleSheet("font-weight:600")
+            card.setStyleSheet("QFrame#card{background:" + C["PANEL"] + ";border-radius:8px;border:2px solid %s}"
+                               % ("#e5484d" if pinned else C["BORDER"]))
+            button.setText("Click again to GO LIVE" if armed else "Unpin" if pinned else "Live this Screen")
+            button.setStyleSheet("padding:6px;border:none;border-radius:5px;font-weight:600;color:%s;background:%s"
+                                 % (("white", "#d32f2f") if armed else (C["FG"], C["BTN"]) if pinned else (C["ON_ACCENT"], C["ACCENT"])))
+
+        self.arrange_cards()
+
+    def live_screen(self, key):
+        """Pin a display as the picture. A second click starts Facebook Live, without a pop-up."""
+        confirm = bool(self.armed) and self.armed[0] == key and time.monotonic() <= self.armed[1]
+        self.armed = None
+        unpin = self.screen_box.currentText() == key and not confirm
+        if unpin:
+            self.screen_box.setCurrentText("(none)")
+            message = "Unpinned. Showing the camera only."
+        else:
+            if self.screen_box.findText(key) < 0:      # plugged in or added after this window opened
+                source = self.all_screens().get(key)
+                if source is None:
+                    return
+                self.sources[key] = source["name"] if isinstance(source, dict) else source
+                self.screen_box.addItem(key)
+            self.screen_box.setCurrentText(key)
+            self.layout_box.setCurrentText(cl.FULL)
+            message = "Screen pinned."
+        self.open_output()
+        if confirm:
+            self.start(True, ask=False)
+        else:
+            if not unpin and not self.proc:
+                if self.key.text().strip():
+                    self.armed = (key, time.monotonic() + 6)
+                    message += " Click the red button to go live on Facebook."
+                else:
+                    message += " Paste your Facebook stream key to go live."
+            self.status.setText(message)
+        self.update_strip()
+
     def default_sizes(self):
-        mixer, sources, controls, lyrics = self.docks
-        self.host.resizeDocks([mixer, sources, controls], [560, 300, 260], Qt.Horizontal)
-        self.host.resizeDocks([mixer], [300], Qt.Vertical)
-        self.host.resizeDocks([lyrics], [320], Qt.Horizontal)
+        mixer, sources, controls, lyrics, screens = self.docks
+        self.host.resizeDocks([screens], [470], Qt.Horizontal)
+        self.host.resizeDocks([sources, controls, mixer], [300, 320, 700], Qt.Horizontal)
+        self.host.resizeDocks([mixer], [360], Qt.Vertical)
 
     def set_camera(self, index):
         super().set_camera(index)
@@ -823,12 +1095,13 @@ class Studio(Window):
 
     def make_strip(self, title, color):
         panel = QFrame(objectName="strip")
-        panel.setFixedWidth(84)
-        panel.setStyleSheet(STRIP_STYLE)
+        panel.setMinimumWidth(62)
+        panel.setMaximumWidth(84)
+        panel.setStyleSheet(themed(STRIP_STYLE))
         column = QVBoxLayout(panel)
         column.setContentsMargins(3, 0, 3, 3)
         head = QLabel(title, alignment=Qt.AlignCenter)
-        head.setStyleSheet(f"background:{color}; color:white; font-weight:bold; padding:3px")
+        head.setStyleSheet(f"background:{color}; color:{C['ON_ACCENT'] if color == C['ACCENT'] else 'white'}; font-weight:bold; padding:3px")
         column.addWidget(head)
         return panel, column
 
@@ -844,7 +1117,7 @@ class Studio(Window):
             self.cfg["trims"] = ",".join(str(f.value()) for f in self.trims)
             self.cfg["trimmutes"] = ",".join("1" if m.isChecked() else "" for m in self.trim_mutes)
         for i in range(count):
-            panel, column = self.make_strip(f"IN {i + 1}", "#1c357a")
+            panel, column = self.make_strip(f"IN {i + 1}", C["ACCENT"])
             name = QLineEdit(names.get(str(i), ""))
             name.setPlaceholderText("Name")
             name.setMaxLength(14)
@@ -875,7 +1148,7 @@ class Studio(Window):
             self.trim_mutes.append(mute)
             self.trim_meters.append(meter)
 
-    def start(self, live, retry=False):
+    def start(self, live, retry=False, ask=True):
         if self.proc:
             return
         if not retry:
@@ -884,7 +1157,7 @@ class Studio(Window):
         if live and not key:
             self.status.setText("Paste the stream key from Facebook Live Producer.")
             return
-        if live and not retry and QMessageBox.question(self, "Go live", "Start sending to Facebook?") != QMessageBox.Yes:
+        if live and ask and not retry and QMessageBox.question(self, "Go live", "Start sending to Facebook?") != QMessageBox.Yes:
             return
         self.cfg.update(keep=self.keep.isChecked(), aspect=self.store.value("aspect", "16:9"))
         self.size = cl.output_size(self.cfg["size"], self.cfg["aspect"])
@@ -1053,7 +1326,7 @@ class Studio(Window):
         self.monitor.close()
         self.stop()
         self.save()
-        self.store.setValue("docks", self.host.saveState())
+        self.store.setValue("docks_v2", self.host.saveState())
         if self.overlay.full:                       # keep the small position for next time
             self.overlay.full = False
             self.overlay.resize(self.small_box)
@@ -1090,17 +1363,18 @@ def mode_name(f):
 
 
 def dark(app):
-    """OBS-like dark colours."""
+    """Colours of the active theme, for dialogs, menus and lists."""
     app.setStyle("Fusion")
-    colors = QPalette(QColor("#2b2e38"), QColor("#1f212a"))     # buttons, window
-    colors.setColor(QPalette.Base, QColor("#161820"))
-    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
-        colors.setColor(role, QColor("#e6e8ee"))
-    colors.setColor(QPalette.Highlight, QColor("#476bd7"))
+    colors = QPalette(QColor(C["BTN"]), QColor(C["BG"]))     # buttons, window
+    for role, key in ((QPalette.Base, "INPUT"), (QPalette.AlternateBase, "CARD"), (QPalette.WindowText, "FG"),
+                      (QPalette.Text, "FG"), (QPalette.ButtonText, "FG"), (QPalette.PlaceholderText, "MUTED"),
+                      (QPalette.Highlight, "ACCENT"), (QPalette.HighlightedText, "ON_ACCENT")):
+        colors.setColor(role, QColor(C[key]))
     app.setPalette(colors)
 
 
-def main(data_dir=None, grab=None):
+def main(data_dir=None, grab=None, colors=None):
+    C.update(colors or {})
     app = QApplication(sys.argv[:1])
     dark(app)
     window = Studio(Path(data_dir or Path(__file__).parent), grab)
