@@ -50,7 +50,7 @@ jobs:
 
       - name: Make the portable zip
         shell: pwsh
-        run: Compress-Archive -Path dist\DisplayControl\* -DestinationPath DisplayControl_Portable.zip -Force
+        run: Compress-Archive -Path dist\DisplayControl\* -DestinationPath TanghalDeck_Portable.zip -Force
 
       - name: Make the installer
         shell: pwsh
@@ -63,6 +63,14 @@ jobs:
       - name: Generate installer SHA-256 checksum
         shell: pwsh
         run: |
+          $hash = (Get-FileHash installer_output/TanghalDeck_Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  TanghalDeck_Setup.exe" | Set-Content installer_output/TanghalDeck_Setup.exe.sha256 -Encoding ascii
+
+      # Copies installed before the rename only look for the old file name.
+      - name: Keep the old installer name for existing users
+        shell: pwsh
+        run: |
+          Copy-Item installer_output/TanghalDeck_Setup.exe installer_output/DisplayControl_Setup.exe
           $hash = (Get-FileHash installer_output/DisplayControl_Setup.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  DisplayControl_Setup.exe" | Set-Content installer_output/DisplayControl_Setup.exe.sha256 -Encoding ascii
 
@@ -70,16 +78,18 @@ jobs:
         with:
           name: DisplayControl
           path: |
-            installer_output/DisplayControl_Setup.exe
-            installer_output/DisplayControl_Setup.exe.sha256
-            DisplayControl_Portable.zip
+            installer_output/TanghalDeck_Setup.exe
+            installer_output/TanghalDeck_Setup.exe.sha256
+            TanghalDeck_Portable.zip
 
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            installer_output/TanghalDeck_Setup.exe
+            installer_output/TanghalDeck_Setup.exe.sha256
             installer_output/DisplayControl_Setup.exe
             installer_output/DisplayControl_Setup.exe.sha256
-            DisplayControl_Portable.zip
+            TanghalDeck_Portable.zip
           generate_release_notes: true
