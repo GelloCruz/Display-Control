@@ -42,7 +42,7 @@ copy /y icon.ico "dist\DisplayControl\icon.ico" >nul
 
 echo.
 echo [3/4] Making the portable zip...
-powershell -NoProfile -Command "Compress-Archive -Path 'dist\DisplayControl\*' -DestinationPath 'DisplayControl_Portable.zip' -Force"
+powershell -NoProfile -Command "Compress-Archive -Path 'dist\DisplayControl\*' -DestinationPath 'TanghalDeck_Portable.zip' -Force"
 
 echo.
 echo [4/4] Making the installer (Inno Setup)...
@@ -60,7 +60,7 @@ if defined ISCC goto haveiscc
 echo.
 echo Could not install Inno Setup automatically.
 echo Install it from https://jrsoftware.org/isdl.php then run this file again.
-echo The portable version was still built: DisplayControl_Portable.zip
+echo The portable version was still built: TanghalDeck_Portable.zip
 goto done
 
 :haveiscc
@@ -69,8 +69,8 @@ if errorlevel 1 goto isfail
 echo.
 echo ==============================================
 echo  DONE
-echo  Installer : installer_output\DisplayControl_Setup.exe
-echo  Portable  : DisplayControl_Portable.zip
+echo  Installer : installer_output\TanghalDeck_Setup.exe
+echo  Portable  : TanghalDeck_Portable.zip
 echo  Share the Setup.exe. On any Windows PC: double-click, Next, Install.
 echo  The PC needs Microsoft PowerPoint for the PowerPoint feature.
 echo ==============================================

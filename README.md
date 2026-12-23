@@ -2,7 +2,7 @@
 
 Run every screen from one Windows app. Send a PowerPoint, a countdown timer, a message, a black screen or a video to any monitor or projector, and control it all from a single window.
 
-**Download:** go to [Releases](../../releases/latest) and get `DisplayControl_Setup.exe`, then double-click it and choose Next and Install.
+**Download:** go to [Releases](../../releases/latest) and get `TanghalDeck_Setup.exe`, then double-click it and choose Next and Install.
 
 ## Features
 - PowerPoint remote: next, previous, jump to any slide from thumbnails, with a current and next slide preview; **Show Current PPT** restores the presentation and remote without choosing the file again
@@ -32,13 +32,13 @@ python display_control.py
 or just double-click `start.bat`.
 
 ## Build the installer
-On Windows with Python 3.12 or 3.13, double-click `build_exe.bat`. It produces `installer_output\DisplayControl_Setup.exe` and `DisplayControl_Portable.zip`.
+On Windows with Python 3.12 or 3.13, double-click `build_exe.bat`. It produces `installer_output\TanghalDeck_Setup.exe` and `TanghalDeck_Portable.zip`.
 
 ## In-app updates
 
 The installed Windows app checks GitHub Releases for a newer version at startup. The update prompt includes the release notes, and **Update Now** downloads the installer with a live byte/percentage indicator. The download is verified against the release SHA-256 checksum before installation. The existing Inno Setup installation progress window remains visible while the update is applied in place; the app then reopens automatically. After a successful update, a **What's New** window displays that release's notes once, on the next launch. You can also use **Check for Updates** in the main window. Saved lyrics, lyrics styles and settings are stored in `%APPDATA%\DisplayControl` and are not removed by an update.
 
-Publish releases with version tags (for example `v1.1.5`) so the updater can detect them. The release must include `DisplayControl_Setup.exe`.
+Publish releases with version tags (for example `v1.1.5`) so the updater can detect them. The release must include `TanghalDeck_Setup.exe`.
 
 ## Publish a new version
 1. Update `APP_VERSION` in `app_version.py` and write the user-facing changes in `RELEASE_NOTES.md`.

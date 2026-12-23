@@ -10,7 +10,7 @@ from pathlib import Path
 
 REPOSITORY = "GelloCruz/Display-Control"
 RELEASE_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
-SETUP_ASSET = "DisplayControl_Setup.exe"
+SETUP_ASSET = "TanghalDeck_Setup.exe"
 CHECKSUM_ASSET = f"{SETUP_ASSET}.sha256"
 MIN_INSTALLER_SIZE = 100_000
 
