@@ -23,6 +23,7 @@ import time
 import tkinter as tk
 import remote_access
 import remote_client
+import lyrics_transfer
 from collections import OrderedDict
 from pathlib import Path
 from tkinter import font as tkfont
@@ -4408,6 +4409,94 @@ class App:
             for widget in (row, label):
                 widget.bind("<Button-1>", lambda e: (self.toggle_folder(name), "break")[1])
 
+    # ---------- import / export ----------
+    def export_lyrics_menu(self):
+        menu = tk.Menu(self.lyrics_manager, tearoff=0)
+        song = self.selected_song()
+        if song:
+            menu.add_command(label=f"Selected song: {song.get('title', 'Song')}",
+                             command=lambda: self.export_lyrics([song], [], song.get("title", "Song")))
+        for name in self.lyrics_folders:
+            inside = [x for x in self.lyrics_songs if x.get("folder") == name]
+            menu.add_command(label=f"Folder: {name} ({len(inside)})",
+                             command=lambda n=name, i=inside: self.export_lyrics(i, [n], n))
+        menu.add_separator()
+        menu.add_command(label="Everything", command=lambda: self.export_lyrics(
+            self.lyrics_songs, self.lyrics_folders, "All lyrics"))
+        menu.tk_popup(*self.lyrics_manager.winfo_pointerxy())
+
+    def export_lyrics(self, songs, folders, name):
+        folders = list(folders) + [x["folder"] for x in songs if x.get("folder") and x["folder"] not in folders]
+        folders = list(dict.fromkeys(folders))
+        if not songs and not folders:
+            messagebox.showinfo("Export", "There are no songs to export.", parent=self.lyrics_manager)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.lyrics_manager, title="Export lyrics", defaultextension=lyrics_transfer.EXTENSION,
+            initialfile=re.sub(r'[<>:"/\\|?*]', "-", name).strip() or "Lyrics",
+            filetypes=[("Lyrics export", "*" + lyrics_transfer.EXTENSION)])
+        if not path:
+            return
+        try:
+            self.lyrics_manager.configure(cursor="watch")
+            self.lyrics_manager.update_idletasks()
+            missing = lyrics_transfer.export_file(path, songs, folders, self.lyrics_style, SONG_BG_KEYS)
+        except Exception as e:
+            messagebox.showerror("Export", f"Could not export.\n\n{e}", parent=self.lyrics_manager)
+            return
+        finally:
+            self.lyrics_manager.configure(cursor="")
+        note = f"Exported {len(songs)} song(s).\n\n{path}"
+        if missing:
+            note += "\n\nThese background files were not found, so they are NOT included:\n" + "\n".join(missing[:8])
+        messagebox.showinfo("Export", note, parent=self.lyrics_manager)
+
+    def import_lyrics(self):
+        path = filedialog.askopenfilename(
+            parent=self.lyrics_manager, title="Import lyrics",
+            filetypes=[("Lyrics export", "*" + lyrics_transfer.EXTENSION), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            self.lyrics_manager.configure(cursor="watch")
+            self.lyrics_manager.update_idletasks()
+            incoming = lyrics_transfer.read_file(path, DATA_DIR / "lyrics_media")
+        except Exception as e:
+            messagebox.showerror("Import", f"Could not import this file.\n\n{e}", parent=self.lyrics_manager)
+            return
+        finally:
+            self.lyrics_manager.configure(cursor="")
+        # Text style and transitions are shared by all songs, so ask before replacing them.
+        use_style = not self.lyrics_songs or messagebox.askyesno(
+            "Import", "Also use the text style, transitions and default background from this file?\n\n"
+            "Yes: looks the same as on the other PC (this also affects songs already here).\n"
+            "No: keep this PC's settings. Imported songs still keep their own backgrounds.",
+            parent=self.lyrics_manager)
+        old_songs, old_folders = self.lyrics_songs, self.lyrics_folders
+        songs, folders, added, updated = lyrics_transfer.merge(old_songs, old_folders, incoming)
+        self.lyrics_songs, self.lyrics_folders = songs, folders
+        if not (self.save_lyrics() and self.save_folders()):
+            self.lyrics_songs, self.lyrics_folders = old_songs, old_folders
+            return
+        if use_style:
+            for key, value in {**incoming["style"], **incoming["default_bg"]}.items():
+                if key in lyrics_transfer.PROFILE_KEYS:
+                    self.lyrics_style.setdefault(key, {}).update(value)
+                else:
+                    self.lyrics_style[key] = value
+            try:
+                temp = LYRICS_STYLE_FILE.with_suffix(".json.tmp")
+                temp.write_text(json.dumps(self.lyrics_style, indent=2), encoding="utf-8")
+                temp.replace(LYRICS_STYLE_FILE)
+            except Exception as e:
+                messagebox.showerror("Import", f"Songs imported, but the style was not saved.\n\n{e}",
+                                     parent=self.lyrics_manager)
+        self.lyrics_open_folders.update(incoming["folders"])
+        self.refresh_lyrics_list()
+        self.refresh_lyrics_display()
+        self.draw_lyrics_manager_preview()
+        messagebox.showinfo("Import", f"Added {added} song(s), updated {updated}.", parent=self.lyrics_manager)
+
     def style_for(self, song):
         """The shared lyrics style, with this song's own background on top."""
         style = dict(self.lyrics_style)
@@ -4461,6 +4550,10 @@ class App:
         self.lyrics_expanded_index = None
         self._lyrics_accordion_initialized = True
         self.btn(left, "＋ New Folder", self.new_folder, small=True).pack(fill="x", padx=10, pady=(0, 4))
+        transfer = tk.Frame(left, bg=CARD)
+        transfer.pack(fill="x", padx=8, pady=(0, 4))
+        for label, fn in (("Import…", self.import_lyrics), ("Export…", self.export_lyrics_menu)):
+            self.btn(transfer, label, fn, small=True).pack(side="left", padx=2, expand=True, fill="x")
         list_shell = tk.Frame(left, bg=INPUT)
         list_shell.pack(fill="both", expand=True, padx=10, pady=4)
         self.lyrics_list_canvas = tk.Canvas(list_shell, bg=INPUT, highlightthickness=0, bd=0)

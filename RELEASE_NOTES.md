@@ -1,4 +1,8 @@
-﻿# 1.1.24
+﻿# 1.1.25
+
+- Saved Lyrics: Import and Export a song, a folder, or everything to move it to another PC, including backgrounds, text style and transitions.
+
+# 1.1.24
 
 - Modern Navigation: improved access to dashboard sections and application controls.
 - PowerPoint Remote: added Main + Slide Cards presentation layout.
