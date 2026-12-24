@@ -104,6 +104,11 @@ class Overlay(QGraphicsRectItem):
 class Handles(QGraphicsRectItem):
     """Red border and white corner squares, drawn above the screen picture."""
     def paint(self, painter, option, widget=None):
+        # Keep the interactive handles visible in the preview, but omit them
+        # from the encoded frame without toggling visibility (which invalidates
+        # the graphics scene on every frame).
+        if getattr(self, "suppress_output", False):
+            return
         r = self.parentItem().rect()
         painter.setPen(QPen(QColor(255, 70, 70), 3))
         painter.drawRect(r)
@@ -1080,15 +1085,19 @@ class Studio(Window):
             self.show_line(self.lines.currentRow())
 
     def grab_frame(self):
-        """Draw what you see, without the red handles, at the output size for the encoder."""
+        """Render one output frame without invalidating the scene's handle visibility."""
         image = QImage(*self.size, QImage.Format_ARGB32)
         image.fill(Qt.black)
-        self.handles.setVisible(False)
+        self.handles.suppress_output = True
         painter = QPainter(image)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        self.view.scene().render(painter, QRectF(image.rect()), self.frame.rect())
-        painter.end()
-        self.handles.setVisible(not self.overlay.full)
+        try:
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            self.view.scene().render(painter, QRectF(image.rect()), self.frame.rect())
+        finally:
+            painter.end()
+            self.handles.suppress_output = False
+        # Copy once so the encoder thread owns immutable bytes while Qt prepares
+        # the next frame. QImage's native ARGB32 byte order is BGRA on Windows.
         self.latest = bytes(image.constBits())
         if self.output and self.output.isVisible():
             self.output.setPixmap(QPixmap.fromImage(image).scaled(self.output.size(), Qt.KeepAspectRatio))
@@ -1336,16 +1345,44 @@ class Studio(Window):
         super().closeEvent(e)
 
 
+_VIDEO_ENCODER = None
+
+
+def video_encoder():
+    """Prefer NVIDIA NVENC when this FFmpeg build and its driver can actually use it."""
+    global _VIDEO_ENCODER
+    if _VIDEO_ENCODER is not None:
+        return _VIDEO_ENCODER
+    exe = cl.ffmpeg_exe()
+    try:
+        probe = subprocess.run(
+            [exe, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+             "color=c=black:s=256x256:r=30", "-frames:v", "1", "-an",
+             "-c:v", "h264_nvenc", "-f", "null", "-"],
+            capture_output=True, timeout=10, creationflags=cl.NO_WINDOW)
+        _VIDEO_ENCODER = "h264_nvenc" if probe.returncode == 0 else "libx264"
+    except Exception:
+        _VIDEO_ENCODER = "libx264"
+    return _VIDEO_ENCODER
+
+
 def encoder(cfg, size, port, record, url):
     """FFmpeg command: pictures arrive on stdin, mixed sound on a local socket."""
     rate = int(cfg["vbitrate"])
+    codec = video_encoder()
     cmd = [cl.ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
            "-thread_queue_size", "64", "-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo",
            "-pix_fmt", "bgra", "-video_size", f"{size[0]}x{size[1]}", "-framerate", "30", "-i", "pipe:0",
            "-thread_queue_size", "1024", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", f"tcp://127.0.0.1:{port}",
-           "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", cfg["preset"], "-tune", "zerolatency",
-           "-pix_fmt", "yuv420p", "-b:v", f"{rate}k", "-maxrate", f"{rate}k", "-bufsize", f"{rate}k",
-           "-g", "60", "-c:a", "aac", "-b:a", f"{cfg['abitrate']}k", "-flags", "+global_header", "-shortest"]
+           "-map", "0:v", "-map", "1:a", "-c:v", codec]
+    if codec == "h264_nvenc":
+        # Low-latency CBR NVENC: keep lookahead/AQ off to minimize frame delay.
+        cmd += ["-preset", "p4", "-tune", "ll", "-rc", "cbr", "-rc-lookahead", "0",
+                "-bf", "0", "-spatial-aq", "0", "-temporal-aq", "0"]
+    else:
+        cmd += ["-preset", cfg.get("preset", "ultrafast"), "-tune", "zerolatency"]
+    cmd += ["-pix_fmt", "yuv420p", "-b:v", f"{rate}k", "-maxrate", f"{rate}k", "-bufsize", f"{rate}k",
+            "-g", "60", "-c:a", "aac", "-b:a", f"{cfg['abitrate']}k", "-flags", "+global_header", "-shortest"]
     fps = cfg["stream_fps"]
     cmd[cmd.index("-framerate") + 1] = fps
     cmd[cmd.index("-g") + 1] = str(int(fps) * 2)

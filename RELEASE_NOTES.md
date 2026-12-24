@@ -1,4 +1,11 @@
-﻿# 1.1.25
+﻿# 1.1.26
+
+- Navigation: Hide panel / Open panel button, remembered between sessions.
+- Camera & Live: uses NVIDIA hardware encoding when available.
+- Smoother output frame rendering while streaming or recording.
+- Fixed the status message after choosing a layout preset.
+
+# 1.1.25
 
 - Saved Lyrics: Import and Export a song, a folder, or everything to move it to another PC, including backgrounds, text style and transitions.
 

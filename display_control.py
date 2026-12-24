@@ -218,6 +218,7 @@ DEFAULT_SETTINGS = {
     "media_autoplay": True,
     "media_loop": False,
     "ppt_loop": False,
+    "show_nav_panel": True,
     "ppt_remote_layout": "presenter",
     "timer_sound": True,
     "timer_sound_file": "",
@@ -3170,15 +3171,33 @@ class App:
         # Modern section navigation: quick jumps without replacing existing tools.
         nav = tk.Frame(c, bg=PANEL)
         nav.pack(fill="x", padx=16, pady=(8, 10))
+        panel = tk.Frame(nav, bg=PANEL)
+
+        def show_panel(show):
+            if show:
+                panel.pack(side="left", after=toggle)
+            else:
+                panel.pack_forget()
+            toggle.config(text="◀  Hide panel" if show else "▶  Open panel")
+
+        def toggle_panel():
+            show = not self.settings.get("show_nav_panel")
+            self.settings.set("show_nav_panel", show)
+            self.settings.save()
+            show_panel(show)
+
+        toggle = self.btn(nav, "", toggle_panel, small=True)
+        toggle.pack(side="left", padx=(0, 8))
         self.nav_buttons = {}
         for label, key in (("Overview", "overview"), ("Displays", "displays"),
                            ("Timer", "timer"), ("Media", "media")):
-            b = self.btn(nav, label, lambda k=key: self.navigate_section(k), small=True)
+            b = self.btn(panel, label, lambda k=key: self.navigate_section(k), small=True)
             b.pack(side="left", padx=(0, 6))
             self.nav_buttons[key] = b
-        tk.Frame(nav, bg=BORDER, width=1).pack(side="left", fill="y", padx=8, pady=5)
-        self.btn(nav, "Remote access", self.open_remote_access, small=True).pack(side="left", padx=2)
-        self.btn(nav, "Remote control", self.open_remote_control, small=True).pack(side="left", padx=2)
+        tk.Frame(panel, bg=BORDER, width=1).pack(side="left", fill="y", padx=8, pady=5)
+        self.btn(panel, "Remote access", self.open_remote_access, small=True).pack(side="left", padx=2)
+        self.btn(panel, "Remote control", self.open_remote_control, small=True).pack(side="left", padx=2)
+        show_panel(self.settings.get("show_nav_panel"))
         self.btn(nav, "Settings", self.open_settings, small=True).pack(side="right", padx=(6, 0))
         self.btn(nav, "Customize", self.open_customize, small=True).pack(side="right", padx=2)
 
@@ -4075,7 +4094,7 @@ class App:
             self.layout_key = None
             self.relayout()
             self.save_dashboard()
-            layout_status.configure(text=f"Applied: {name.split(' — ', 1)[0]}")
+            self._layout_status.configure(text=f"Applied: {name.split(' — ', 1)[0]}")
 
         def fill():
             for w in win.winfo_children():
@@ -4090,11 +4109,11 @@ class App:
                 state="readonly", width=48
             )
             layout_picker.pack(fill="x", pady=(2, 3))
-            layout_status = tk.Label(
+            self._layout_status = tk.Label(
                 layout_row, text="Choose a layout to arrange the dashboard automatically.",
                 bg=BG, fg=MUTED, font=(UI_FONT, 8), anchor="w", wraplength=330, justify="left"
             )
-            layout_status.pack(fill="x", pady=(2, 4))
+            self._layout_status.pack(fill="x", pady=(2, 4))
             layout_picker.bind("<<ComboboxSelected>>", lambda _event: apply_layout_preset(layout_var.get()))
             heading(win, "SECTIONS (show and order)")
             tk.Label(win, text="Drag any section header to dock it on another section. Drag the divider between bottom sections to resize them. The layout reflows when the window is resized.",
