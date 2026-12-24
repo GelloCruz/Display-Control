@@ -47,6 +47,9 @@ if errorlevel 1 (
 echo Installing camera and sound packages...
 %PY% -m pip install numpy imageio-ffmpeg "soundcard>=0.4.4" PySide6
 if errorlevel 1 echo Could not install them. Camera ^& Live will have no sound until this works.
+echo Installing NDI output package...
+%PY% -m pip install cyndilib==0.1.4
+if errorlevel 1 echo Could not install cyndilib. NDI output will not work.
 echo Starting Display Control...
 %PY% display_control.py
 if errorlevel 1 (

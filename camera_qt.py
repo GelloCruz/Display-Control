@@ -849,14 +849,22 @@ class Studio(Window):
             self.cards.pop(key)[0].deleteLater()
         if self.armed and time.monotonic() > self.armed[1]:
             self.armed = None
+        # A screenshot of every display is slow and pauses the preview, so take them less often,
+        # and much less often while recording or live (about every 10 seconds instead of 1).
+        self.thumb_tick = getattr(self, "thumb_tick", -1) + 1
+        refresh = self.thumb_tick % (8 if self.proc else 3) == 0
         for key, source in found.items():
-            if key not in self.cards:
+            new = key not in self.cards
+            if new:
                 self.cards[key] = self.make_card(key)
             card, title, picture, button = self.cards[key]
             shot = QPixmap()
+            take = new or refresh
             if isinstance(source, dict):
                 label = key[6:] + "  ·  TEST"
-                if source.get("image"):
+                if not take:
+                    pass
+                elif source.get("image"):
                     shot = QPixmap(source["image"])
                 elif source.get("hwnd") and self.grab:
                     image = self.grab(source["hwnd"], source["w"], source["h"])
@@ -866,8 +874,11 @@ class Studio(Window):
             else:
                 main = source == QApplication.primaryScreen()
                 label = key.replace("\\\\.\\", "") + ("  ·  MAIN" if main else "")
-                shot = source.grabWindow(0)
-            if shot.isNull():
+                if take:
+                    shot = source.grabWindow(0)
+            if not take:
+                pass        # keep the last thumbnail
+            elif shot.isNull():
                 picture.setText("Nothing shown yet")
             else:
                 picture.setPixmap(shot.scaled(640, 360, Qt.KeepAspectRatio, Qt.SmoothTransformation))
@@ -1002,7 +1013,8 @@ class Studio(Window):
                 recommend.setText(f"Test failed: {result}")
             else:
                 apply(result[0])
-                recommend.setText("Applied. Click Save to keep it.")
+                used = "NVIDIA graphics" if video_encoder() == "h264_nvenc" else "processor"
+                recommend.setText(f"Applied ({used} encoding). Click Save to keep it.")
         def test():
             self.recommended.clear()
             recommend.setEnabled(False)
@@ -1010,7 +1022,7 @@ class Studio(Window):
             height = self.camera.cameraFormat().resolution().height() if self.camera else 0
             def work():
                 try:
-                    self.recommended.append(cl.recommend(height))
+                    self.recommended.append(cl.recommend(height, video_encoder() == "h264_nvenc"))
                 except Exception as e:
                     self.recommended.append(e)
             threading.Thread(target=work, daemon=True).start()

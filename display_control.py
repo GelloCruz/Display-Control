@@ -22,8 +22,11 @@ import threading
 import time
 import tkinter as tk
 import remote_access
+import scripture
+import ndi_output
 import remote_client
 import lyrics_transfer
+import midi_control
 from collections import OrderedDict
 from pathlib import Path
 from tkinter import font as tkfont
@@ -191,7 +194,7 @@ LYRICS_STYLE_FILE = DATA_DIR / "lyrics_style.json"
 DASHBOARD_FILE = DATA_DIR / "dashboard.json"
 SECTIONS = {"displays": "Displays", "timer": "Timer", "media": "Media"}
 CARD_BUTTONS = ("Timer", "Black", "Message", "PowerPoint", "Media", "Copy of", "Show Current PPT",
-                "Lyrics", "Duplicate to…", "Rename", "Close")
+                "Lyrics", "Bible", "NDI output", "Stop NDI", "Duplicate to…", "Rename", "Close")
 
 # ----------------------------------------------------------------------------
 # Settings
@@ -958,6 +961,7 @@ class MovingBackground:
         player = self._open_video(speed)
         fine_timer(True)
         prev, prev_t, tail, fade_from = None, 0.0, None, 0.0
+        shown_at = 0.0
         try:
             last_new = time.time()
             changed_at = None
@@ -995,6 +999,13 @@ class MovingBackground:
                 last_new = time.time()
                 wait = max(0.0, float(val)) if not isinstance(val, str) else 0.0
                 due = time.time() + wait
+                # 50 and 60 FPS videos: show every other picture. Drawing all of them full screen
+                # costs twice as much and slows the display, the preview and the recording.
+                if self._raw is not None and due - shown_at < 0.030:
+                    if wait and self._stop.wait(min(wait, 0.5)):
+                        return
+                    continue
+                shown_at = due
                 if prev is not None and t < prev_t - 0.5:   # it went back to the start: cross-fade
                     tail, fade_from = prev, time.time()
                 prev, prev_t = raw, t
@@ -1990,6 +2001,8 @@ class DisplayWindow:
             self.lyrics_canvas = tk.Canvas(w, bg="#080d1c", highlightthickness=0, bd=0)
             self.lyrics_canvas.place(x=0, y=0, relwidth=1, relheight=1)
             self.label.place_forget()
+        elif mode == "scripture":
+            scripture.attach(self)
         elif mode == "timer":
             self.face = TimerFace(w, DIGITS_FONT)
             self.face.place(x=0, y=0, relwidth=1, relheight=1)
@@ -2412,6 +2425,8 @@ class DisplayWindow:
             return f"Media: {os.path.basename(self.arg[0])}"
         if self.mode == "lyrics":
             return f"Lyrics: {self.arg.get('title', 'Song')}"
+        if self.mode == "scripture":
+            return f"Bible: {self.arg['slides'][self.arg['index']][1]}"
         return {"timer": "Timer", "black": "Black screen", "message": "Message",
                 "identify": "Display number", "mirror": f"Copy of display {self.arg}"}[self.mode]
 
@@ -2465,6 +2480,8 @@ class DisplayWindow:
             self.set_text(str(self.mon.idx))
         elif self.mode == "lyrics":
             self.refresh_lyrics()
+        elif self.mode == "scripture":
+            self.redraw_scripture()
         elif self.mode == "media":
             if self.media_error:
                 self.label.config(text=f"Could not play this file:\n{self.media_error}", fg="white",
@@ -2915,6 +2932,51 @@ class PreviewWorker(threading.Thread):
         return {"panels": panels, "mirrors": mirrors}
 
 
+def flow(box, items, right=0, gap=6, pady=3):
+    """Place widgets (children of box) left to right, wrapping to new lines when the box is narrow.
+    The last `right` widgets sit against the right edge. `items` may be a function returning the list."""
+    def arrange(_=None):
+        if not box.winfo_exists():
+            return
+        all_items = items() if callable(items) else items
+        for child in box.winfo_children():
+            if child not in all_items:
+                child.place_forget()
+        natural = sum(w.winfo_reqwidth() + gap for w in all_items) + gap
+        width = box.winfo_width() if box.winfo_width() > 1 else natural
+        lines, used = [[]], gap
+        for w in all_items:
+            need = min(w.winfo_reqwidth(), width - 2 * gap) + gap
+            if lines[-1] and used + need > width:
+                lines.append([])
+                used = gap
+            lines[-1].append(w)
+            used += need
+        first_right = all_items[len(all_items) - right:] if right else []
+        y = pady
+        for line in lines:
+            height = max(w.winfo_reqheight() for w in line)
+            x = gap
+            tail = [w for w in line if w in first_right]
+            tail_x = width - sum(w.winfo_reqwidth() + gap for w in tail)
+            for w in line:
+                if tail and w is tail[0]:
+                    x = max(x, tail_x)
+                size = min(w.winfo_reqwidth(), width - 2 * gap)
+                w.place(x=x, y=y + (height - w.winfo_reqheight()) // 2, width=size)
+                x += size + gap
+            y += height + 2 * pady
+        box.config(width=natural, height=y - pady)
+    box.bind("<Configure>", arrange, add="+")
+    box.after_idle(arrange)
+    return arrange
+
+
+def wrap_label(label, margin=8):
+    """Keep a label's text wrapped to the width it actually has."""
+    label.bind("<Configure>", lambda e: label.config(wraplength=max(80, e.width - margin)), add="+")
+
+
 class App:
     def __init__(self):
         self.root = tk.Tk()
@@ -2923,7 +2985,10 @@ class App:
         apply_appearance(self.root, self.settings)
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         self.root.geometry(f"{min(1100, sw - 80)}x{min(780, sh - 120)}+40+30")
-        self.root.minsize(420, 320)
+        self.root.minsize(min(360, sw), min(480, sh - 80))
+        self.maximize(self.root)
+        self.root.bind("<F11>", lambda e: self.root.attributes("-fullscreen", not self.root.attributes("-fullscreen")))
+        self.root.bind("<Escape>", lambda e: self.root.attributes("-fullscreen", False))
         self._seek_hold_until = 0.0
         self.sct = (getattr(mss, "MSS", None) or mss.mss)()
         self.mons = [Mon(i + 1, m) for i, m in enumerate(self.sct.monitors[1:])]
@@ -2933,6 +2998,7 @@ class App:
         except Exception:
             self.display_names = {}
         self.windows = {}
+        self.ndi = {}                              # display number -> running NDI output
         self.test_count = 0                        # never saved: the app always starts in normal mode
         self.test_size = "Medium (640\u00d7360)"
         self.ppt_ctl = self.ppt_remote = None
@@ -3002,6 +3068,7 @@ class App:
         self._ptr_dirty = True
         self.preview = PreviewWorker(self)
         self.build_ui()
+        self.midi = midi_control.MIDIController(self._midi_action, DATA_DIR / "midi.json")
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         self._update_check_running = False
         self._update_skipped_version = None
@@ -3017,6 +3084,12 @@ class App:
         self.media_loop()
 
     # ---------- shared helpers ----------
+    def maximize(self, win):
+        try:
+            win.state("zoomed")                    # Windows
+        except tk.TclError:
+            win.attributes("-zoomed", True)        # Linux
+
     def cfg(self, widget, **kw):
         """widget.config(...) that does nothing when the values are already shown. Re-applying
         identical text or colours still makes Tk redraw the widget, and that adds up."""
@@ -3152,33 +3225,32 @@ class App:
 
         top = tk.Frame(c, bg=PANEL)
         top.pack(fill="x")
-        logo = tk.Canvas(top, width=38, height=38, bg=PANEL, highlightthickness=0)
-        logo.pack(side="left", padx=(16, 10), pady=12)
+        brand = tk.Frame(top, bg=PANEL)
+        logo = tk.Canvas(brand, width=38, height=38, bg=PANEL, highlightthickness=0)
+        logo.pack(side="left", padx=(10, 10), pady=8)
         logo.create_rectangle(1, 4, 37, 30, fill=ACCENT, width=0)          # a screen on a stand
         logo.create_rectangle(16, 30, 22, 34, fill=ACCENT, width=0)
         logo.create_rectangle(9, 34, 29, 37, fill=ACCENT, width=0)
         logo.create_polygon(15, 10, 15, 24, 27, 17, fill=ON_ACCENT)
-        name = tk.Frame(top, bg=PANEL)
+        name = tk.Frame(brand, bg=PANEL)
         name.pack(side="left")
         tk.Label(name, text="Tanghal Deck", font=(UI_FONT, 16, "bold"), bg=PANEL, fg=FG).pack(anchor="w")
         tk.Label(name, text="Control every screen from one place", font=(UI_FONT, 9), bg=PANEL,
                  fg=MUTED).pack(anchor="w")
-        self.btn(top, "⚙  Settings", self.open_settings, small=True).pack(side="right", padx=(0, 16))
-        self.btn(top, "▦  Customize", self.open_customize, small=True).pack(side="right", padx=8)
-        self.btn(top, "Check for updates", self.check_for_updates, small=True).pack(side="right")
+        flow(top, [brand,
+                   self.btn(top, "Check for updates", self.check_for_updates, small=True),
+                   self.btn(top, "▦  Customize", self.open_customize, small=True),
+                   self.btn(top, "⚙  Settings", self.open_settings, small=True)], right=3)
         tk.Frame(c, bg=ACCENT, height=2).pack(fill="x")
 
         # Modern section navigation: quick jumps without replacing existing tools.
         nav = tk.Frame(c, bg=PANEL)
         nav.pack(fill="x", padx=16, pady=(8, 10))
-        panel = tk.Frame(nav, bg=PANEL)
+        extra, ends = [], []
 
         def show_panel(show):
-            if show:
-                panel.pack(side="left", after=toggle)
-            else:
-                panel.pack_forget()
             toggle.config(text="◀  Hide panel" if show else "▶  Open panel")
+            nav.after_idle(arrange_nav)
 
         def toggle_panel():
             show = not self.settings.get("show_nav_panel")
@@ -3187,50 +3259,52 @@ class App:
             show_panel(show)
 
         toggle = self.btn(nav, "", toggle_panel, small=True)
-        toggle.pack(side="left", padx=(0, 8))
         self.nav_buttons = {}
         for label, key in (("Overview", "overview"), ("Displays", "displays"),
                            ("Timer", "timer"), ("Media", "media")):
-            b = self.btn(panel, label, lambda k=key: self.navigate_section(k), small=True)
-            b.pack(side="left", padx=(0, 6))
+            b = self.btn(nav, label, lambda k=key: self.navigate_section(k), small=True)
+            extra.append(b)
             self.nav_buttons[key] = b
-        tk.Frame(panel, bg=BORDER, width=1).pack(side="left", fill="y", padx=8, pady=5)
-        self.btn(panel, "Remote access", self.open_remote_access, small=True).pack(side="left", padx=2)
-        self.btn(panel, "Remote control", self.open_remote_control, small=True).pack(side="left", padx=2)
+        for label, command in (("Remote access", self.open_remote_access),
+                               ("Remote control", self.open_remote_control),
+                               ("MIDI Control", self.open_midi_control)):
+            extra.append(self.btn(nav, label, command, small=True))
+        ends.append(self.btn(nav, "Customize", self.open_customize, small=True))
+        ends.append(self.btn(nav, "Settings", self.open_settings, small=True))
+        arrange_nav = flow(nav, lambda: [toggle] + (extra if self.settings.get("show_nav_panel") else []) + ends,
+                           right=2)
         show_panel(self.settings.get("show_nav_panel"))
-        self.btn(nav, "Settings", self.open_settings, small=True).pack(side="right", padx=(6, 0))
-        self.btn(nav, "Customize", self.open_customize, small=True).pack(side="right", padx=2)
 
         tk.Frame(c, bg=ACCENT, height=1).pack(fill="x", pady=(0, 10))
 
         bar = self.card(c, fill="x", padx=16)
 
-        def group(title):
-            tk.Label(bar, text=title, bg=CARD, fg=MUTED, font=(UI_FONT, 10, "bold")).pack(side="left", padx=(14, 8))
+        tools = []
 
-        def add(text, command):
-            button = self.btn(bar, text, command, small=True)
-            button.pack(side="left", padx=3, pady=10)
+        def group(title):
+            tools.append(tk.Label(bar, text=title, bg=CARD, fg=MUTED, font=(UI_FONT, 10, "bold")))
+
+        def add(text, command, **style):
+            button = self.btn(bar, text, command, small=True, **style)
+            tools.append(button)
             return button
 
-        self.btn(bar, "Close all", self.close_all, small=True, danger=True).pack(side="right", padx=10, pady=10)
         group("Displays")
         add("Identify", self.identify)
         add("Refresh", self.refresh)
         self.test_btn = add("Test mode", self.open_test_mode)
-        tk.Frame(bar, bg=BORDER, width=1).pack(side="left", fill="y", padx=(8, 0), pady=6)
         group("Remote")
         add("Remote access", self.open_remote_access)
         add("Control another PC", self.open_remote_control)
-        self.btn(bar, "●  Camera & Live", lambda: open_camera(self), small=True,
-                 primary=True).pack(side="left", padx=(10, 3), pady=10)
+        add("●  Camera & Live", lambda: open_camera(self), primary=True)
+        add("Close all", self.close_all, danger=True)
+        flow(bar, tools, right=1, pady=5)
 
         status = tk.Frame(c, bg=BG)
         status.pack(fill="x", padx=16, pady=(4, 0))
         self.bar_status = tk.Label(status, text="", bg=BG, fg=ACCENT_TXT, font=(UI_FONT, 9))
-        self.bar_status.pack(side="left")
-        self.mouse_lbl = tk.Label(status, text="", bg=BG, fg=MUTED, font=(UI_FONT, 9), width=34, anchor="e")
-        self.mouse_lbl.pack(side="right")
+        self.mouse_lbl = tk.Label(status, text="", bg=BG, fg=MUTED, font=(UI_FONT, 9), anchor="e")
+        flow(status, [self.bar_status, self.mouse_lbl], right=1, pady=0)
 
         # the columns for a wide window; made before the sections so that the sections draw on top
         self.columns = tk.Frame(c, bg=BG)
@@ -3281,16 +3355,25 @@ class App:
         row.pack(fill="x", pady=12)
         for n, (label, var, hi) in enumerate((("Hours", self.hv, 99), ("Minutes", self.mv, 59),
                                               ("Seconds", self.sv, 59))):
-            row.columnconfigure(n, weight=1, uniform="time")
-            self.stepper(row, label, var, hi).grid(row=0, column=n, sticky="ew", padx=(0 if n == 0 else 8, 0))
+            self.stepper(row, label, var, hi)
+        steppers = row.winfo_children()
+
+        def arrange_time(e, cells=steppers, box=row):
+            columns = 3 if e.width >= 370 else 1          # one under another on a narrow window
+            for i in range(3):
+                box.columnconfigure(i, weight=1 if i < columns else 0, uniform="time" if i < columns else "")
+                cells[i].grid(row=i // columns, column=i % columns, sticky="ew",
+                              padx=(0 if i % columns == 0 else 8, 0), pady=2)
+        for i, cell in enumerate(steppers):
+            cell.grid(row=0, column=i, sticky="ew")
+        row.bind("<Configure>", arrange_time)
 
         row = tk.Frame(side, bg=CARD)
         row.pack(fill="x")
         for n, (label, sec) in enumerate((("1 min", 60), ("5 min", 300), ("10 min", 600), ("25 min", 1500),
                                           ("1 hour", 3600))):
-            row.columnconfigure(n, weight=1, uniform="preset")
-            self.btn(row, label, lambda s=sec: self.set_time(s), small=True).grid(row=0, column=n, sticky="ew",
-                                                                                 padx=(0 if n == 0 else 2, 0))
+            self.btn(row, label, lambda s=sec: self.set_time(s), small=True)
+        flow(row, row.winfo_children(), gap=2)
         row = tk.Frame(side, bg=CARD)
         row.pack(fill="x", pady=(12, 0))
         self.timer_pickers = []
@@ -3312,6 +3395,16 @@ class App:
                 self.root.focus_set()          # so Space and R work on the timer again
             box.bind("<<ComboboxSelected>>", picked)
             self.timer_pickers.append((key, box))
+        looks = row.winfo_children()
+
+        def arrange_looks(e, cells=looks):
+            for i, cell in enumerate(cells):
+                if e.width < 340:
+                    cell.grid_configure(row=i, column=0, columnspan=2, padx=0, pady=(0 if i == 0 else 8, 0))
+                else:
+                    cell.grid_configure(row=i // 2, column=i % 2, columnspan=2 if i == 2 else 1,
+                                        padx=(8 if i == 1 else 0, 0), pady=(8 if i == 2 else 0, 0))
+        row.bind("<Configure>", arrange_looks)
 
         # Optional custom still / animated / video background for the timer.
         bg_row = tk.Frame(side, bg=CARD)
@@ -3322,9 +3415,10 @@ class App:
         bg_actions.pack(fill="x", pady=(3, 0))
         self.timer_bg_label = tk.Label(bg_actions, text="No background selected", bg=CARD, fg=FG,
                                        anchor="w", font=(UI_FONT, 9))
-        self.timer_bg_label.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        wrap_label(self.timer_bg_label)
         self.btn(bg_actions, "Clear", self.clear_timer_background, small=True).pack(side="right", padx=(4, 0))
         self.btn(bg_actions, "Browse…", self.browse_timer_background, small=True).pack(side="right")
+        self.timer_bg_label.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.refresh_timer_background_label()
 
         self.switch(side, "Alarm sound", self.sound, self.sound_toggled).pack(anchor="w", pady=(12, 0))
@@ -3347,6 +3441,7 @@ class App:
                        lambda: self.set_media_extra(0)).pack(fill="x", padx=16, pady=(2, 4))
         self.tip = tk.Label(c, text="Space starts or pauses, R resets. Press Esc inside a display window to close it.",
                  bg=BG, fg=MUTED, font=(UI_FONT, 10), wraplength=600)
+        c.bind("<Configure>", lambda e: self.tip.config(wraplength=max(200, e.width - 32)), add="+")
         self.apply_dashboard()
         self.set_media_extra(self.media_extra)
 
@@ -3370,7 +3465,7 @@ class App:
     def check_for_updates(self, silent=False):
         if not getattr(sys, "frozen", False):
             if not silent:
-                messagebox.showinfo("Updates", "Automatic installation is available in the installed Windows version.\n\nYou can download the latest installer from:\nhttps://github.com/GelloCruz/Display-Control/releases/latest", parent=self.root)
+                messagebox.showinfo("Updates", "Automatic installation is available in the installed Windows version.\n\nYou can download the latest installer from:\nhttps://github.com/GelloCruz/TanghalDeck/releases/latest", parent=self.root)
             return
         if latest_release is None:
             if not silent:
@@ -3447,13 +3542,35 @@ class App:
             payload = {
                 "version": APP_VERSION,
                 "notes": bundled_notes.read_text(encoding="utf-8-sig").strip(),
-                "url": f"https://github.com/GelloCruz/Display-Control/releases/tag/v{APP_VERSION}",
+                "url": f"https://github.com/GelloCruz/TanghalDeck/releases/tag/v{APP_VERSION}",
             }
 
         version = str(payload.get("version", "")).strip()
-        notes = str(payload.get("notes", "") or "No release notes were provided.").strip()
+        notes = str(payload.get("notes", "") or "").strip()
         if not version:
             return False
+
+        # Show only the section for the installed version. This works for future
+        # releases automatically while preserving the complete history on GitHub.
+        version_key = version[1:] if version.lower().startswith("v") else version
+        heading_pattern = rf"(?m)^#\s+v?{re.escape(version_key)}\s*$"
+        heading_match = re.search(heading_pattern, notes)
+
+        if heading_match:
+            section_start = heading_match.end()
+            next_heading = re.search(r"(?m)^#{1,6}\s+", notes[section_start:])
+            section_end = (
+                section_start + next_heading.start()
+                if next_heading else len(notes)
+            )
+            notes = notes[section_start:section_end].strip()
+            if not notes:
+                notes = "No changes were listed for this version."
+        elif not notes:
+            notes = "No release notes were provided."
+        else:
+            # If the release body is plain text without version headings, retain it.
+            pass
 
         # Render common Markdown release-note syntax as clean readable text.
         notes = re.sub(r"(?m)^#{1,6}\s*", "", notes)
@@ -4291,12 +4408,14 @@ class App:
                        ("PowerPoint", lambda m=m: self.show_powerpoint(m)),
                        ("Show Current PPT", self.show_current_powerpoint),
                        ("Media", lambda m=m: self.show_media(m)),
-                       ("Lyrics", lambda m=m: self.open_lyrics_library(m)), ("Copy of", None)))
+                       ("Lyrics", lambda m=m: self.open_lyrics_library(m)),
+                       ("Bible", lambda m=m: scripture.Library(self, m)), ("Copy of", None)))
             caption("Manage")
             r2 = tk.Frame(f, bg=CARD)
             r2.pack(fill="x", padx=12, pady=(0, 12))
             group(r2, (("Duplicate to…", lambda m=m: self.duplicate_to_multiple(m)),
                        ("Rename", lambda m=m: self.rename_display(m)),
+                       ("Stop NDI" if m.idx in self.ndi else "NDI output", lambda m=m: ndi_output.toggle(self, m)),
                        ("Close", lambda m=m: self.close_display(m.idx))))
             self.panels[m.idx] = dict(badge=badge, actions=actions, active=None, frame=f, canvas=cv, item=item, note=note, status=status, photo=None, pw=pw, ph=ph,
                                       cur_ring=cur_ring, cur_poly=cur_poly, cur_vis=False,
@@ -4544,11 +4663,13 @@ class App:
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         ww, wh = min(1100, max(640, sw - 60)), min(760, max(440, sh - 90))
         win.geometry(f"{ww}x{wh}+{max(0,(sw-ww)//2)}+{max(0,(sh-wh)//2)}")
-        win.minsize(min(640, ww), min(440, wh)); win.configure(bg=BG)
+        win.minsize(min(360, ww), min(520, wh)); win.configure(bg=BG)
+        self.maximize(win)
         win.protocol("WM_DELETE_WINDOW", win.withdraw)
         head = tk.Frame(win, bg=CARD); head.pack(fill="x", padx=12, pady=12)
-        tk.Label(head, text="SAVED LYRICS", bg=CARD, fg=FG, font=(UI_FONT, 16, "bold")).pack(side="left", padx=10, pady=10)
-        tk.Label(head, text=f"Presenting to {self.display_name(mon)}", bg=CARD, fg=MUTED).pack(side="right", padx=10)
+        flow(head, [tk.Label(head, text="SAVED LYRICS", bg=CARD, fg=FG, font=(UI_FONT, 16, "bold")),
+                    tk.Label(head, text=f"Presenting to {self.display_name(mon)}", bg=CARD, fg=MUTED)],
+             right=1, pady=8)
         body = tk.Frame(win, bg=BG); body.pack(fill="both", expand=True, padx=12, pady=(0,12))
         # The bar between the two panels can be dragged to resize them.
         panes = tk.PanedWindow(body, orient="horizontal", bg=BG, bd=0, sashwidth=8,
@@ -4620,23 +4741,49 @@ class App:
                 list_size["job"] = win.after(150, rewrap_list)
         self.lyrics_list_canvas.bind("<Configure>", on_list_resize)
         self.wheel_targets[str(win)] = lyrics_list_wheel
-        actions=tk.Frame(left,bg=CARD); actions.pack(fill="x",padx=8,pady=8)
+        actions=tk.Frame(left,bg=CARD)
+        actions.pack(fill="x",padx=8,pady=8,side="bottom",before=list_shell)   # keep visible when short
         for label,fn in (("＋ New",self.new_lyric),("Edit",self.edit_lyric),("Delete",self.delete_lyric)):
             self.btn(actions,label,fn,small=True).pack(side="left",padx=2,expand=True,fill="x")
         right=tk.Frame(panes,bg=CARD)
         panes.add(right, minsize=360, stretch="always")
         tk.Label(right,text="PRESENTATION PREVIEW",bg=CARD,fg=MUTED,font=(UI_FONT,10,"bold")).pack(anchor="w",padx=12,pady=(12,5))
-        self.lyrics_preview=tk.Canvas(right,bg=self.lyrics_style.get("background","#081326"),highlightthickness=0,relief="flat",height=260)
+        self.lyrics_preview=tk.Canvas(right,bg=self.lyrics_style.get("background","#081326"),highlightthickness=0,relief="flat",width=1,height=80)
         self.lyrics_preview.pack(fill="both",expand=True,padx=12,pady=5)
         self.lyrics_preview.bind("<Configure>",lambda e:self.draw_lyrics_manager_preview())
         self._lyrics_preview_phase = 0.0
         self._lyrics_preview_job = None
         ctr=tk.Frame(right,bg=CARD); ctr.pack(fill="x",padx=12,pady=8)
-        for c in range(4): ctr.grid_columnconfigure(c,weight=1,uniform="lyric-actions")
-        self.btn(ctr,"◀ Previous",lambda:self.lyrics_step(-1),small=True).grid(row=0,column=0,sticky="ew",padx=3)
-        self.btn(ctr,"Next ▶",lambda:self.lyrics_step(1),small=True,primary=True).grid(row=0,column=1,sticky="ew",padx=3)
-        self.btn(ctr,"Present song",self.present_selected_lyrics,small=True,primary=True).grid(row=0,column=2,sticky="ew",padx=3)
-        self.btn(ctr,"Background & Effects",self.lyrics_background_settings,small=True).grid(row=0,column=3,sticky="ew",padx=3)
+        controls = [
+            self.btn(ctr,"◀ Previous",lambda:self.lyrics_step(-1),small=True),
+            self.btn(ctr,"Next ▶",lambda:self.lyrics_step(1),small=True,primary=True),
+            self.btn(ctr,"Present song",self.present_selected_lyrics,small=True,primary=True),
+            self.btn(ctr,"Background & Effects",self.lyrics_background_settings,small=True)]
+
+        def arrange_controls(e):
+            columns = 4 if e.width >= 560 else 2
+            for c in range(4):
+                ctr.grid_columnconfigure(c, weight=1 if c < columns else 0,
+                                         uniform="lyric-actions" if c < columns else "")
+            for i, button in enumerate(controls):
+                button.grid(row=i // columns, column=i % columns, sticky="ew", padx=3, pady=2)
+        ctr.bind("<Configure>", arrange_controls)
+        ctr.pack_configure(side="bottom", before=self.lyrics_preview)     # never pushed off screen
+
+        def arrange_panes(e):
+            narrow = e.width < 700
+            if narrow == (str(panes.cget("orient")) == "vertical"):
+                if narrow:
+                    panes.paneconfigure(left, height=int(e.height * .55))
+                return
+            panes.configure(orient="vertical" if narrow else "horizontal")
+            if narrow:
+                panes.paneconfigure(left, minsize=220, height=int(e.height * .55))
+                panes.paneconfigure(right, minsize=200)
+            else:
+                panes.paneconfigure(left, minsize=220, width=max(220, min(360, int(e.width * .36))))
+                panes.paneconfigure(right, minsize=360)
+        panes.bind("<Configure>", arrange_panes)
         self.refresh_lyrics_list()
         self.animate_lyrics_manager_preview()
 
@@ -5897,12 +6044,12 @@ class App:
         for text, var in (("Loop", self.media_loop_var), ("Mute", self.media_mute_var)):
             self.switch(options, text, var, self.media_options_changed).pack(side="left", padx=(0, 18))
         crow = self.media_buttons = tk.Frame(row, bg=CARD)
-        self.btn(crow, "↺  Restart", self.media_restart).pack(side="left", padx=3)
-        self.btn(crow, "«  10s", lambda: self.media_skip(-10)).pack(side="left", padx=3)
+        self.btn(crow, "↺  Restart", self.media_restart)
+        self.btn(crow, "«  10s", lambda: self.media_skip(-10))
         self.media_play_btn = self.btn(crow, "►  Play", self.media_toggle, primary=True, width=12)
-        self.media_play_btn.pack(side="left", padx=3)
-        self.btn(crow, "10s  »", lambda: self.media_skip(10)).pack(side="left", padx=3)
-        self.btn(crow, "■  Stop", self.media_stop).pack(side="left", padx=3)
+        self.btn(crow, "10s  »", lambda: self.media_skip(10))
+        self.btn(crow, "■  Stop", self.media_stop)
+        flow(crow, crow.winfo_children())
         volume = tk.Frame(row, bg=CARD)
         tk.Label(volume, text="Volume", bg=CARD, fg=MUTED).pack(side="left", padx=(0, 8))
         self.media_vol_lbl = tk.Label(volume, text=f"{self.media_vol_var.get()}%", width=5, anchor="e",
@@ -5914,12 +6061,15 @@ class App:
         self.media_vol_bar.pack(side="left", fill="x", expand=True)
 
         def arrange(wide):
-            crow.grid(row=0, column=1 if wide else 0, columnspan=1 if wide else 2)
+            small = not wide and 1 < row.winfo_width() < 520
+            crow.grid(row=0, column=1 if wide else 0, columnspan=1 if wide else 2, sticky="ew")
             options.grid(row=0 if wide else 1, column=0, sticky="w", pady=(0 if wide else 10, 0))
             volume.grid(row=0 if wide else 1, column=2 if wide else 1, sticky="e", pady=(0 if wide else 10, 0))
             row.columnconfigure(0, weight=1, uniform="side" if wide else "")
             row.columnconfigure(1, weight=0 if wide else 1)
             row.columnconfigure(2, weight=1 if wide else 0, uniform="side" if wide else "")
+            if small:                      # phone width: volume gets its own line
+                volume.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         arrange(True)
         self.arrange_media = arrange
         row.bind("<Configure>", lambda e: arrange(not self.wide and e.width >= 1080))
@@ -6159,22 +6309,29 @@ class App:
         win.configure(bg=BG)
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         win.geometry(f"{min(1180, int(sw * 0.85))}x{min(780, int(sh * 0.85))}+80+60")
-        win.minsize(560, 380)
+        win.minsize(min(360, sw), min(560, sh - 80))
+        self.maximize(win)
         win.protocol("WM_DELETE_WINDOW", win.withdraw)
         self.wheel_targets[str(win)] = lambda steps: self.gallery_scroll(steps)
 
         top = tk.Frame(win, bg=CARD)
         top.pack(fill="x", padx=10, pady=10)
-        tk.Label(top, text="POWERPOINT REMOTE", bg=CARD, fg=FG, font=(UI_FONT, 15, "bold")).pack(side="left", padx=8)
+        title = tk.Label(top, text="POWERPOINT REMOTE", bg=CARD, fg=FG, font=(UI_FONT, 15, "bold"))
         self.ppt_position = tk.Label(top, text="Slide 1", bg=CARD, fg=ACCENT_TXT, font=(UI_FONT, 12, "bold"))
-        self.ppt_position.pack(side="left", padx=12)
-        self.ppt_note = tk.Label(top, text="", bg=CARD, fg=MUTED, font=(UI_FONT, 10))
-        self.ppt_note.pack(side="left", padx=6)
-        self.btn(top, "◀ Previous", self.ppt_previous).pack(side="right", padx=4)
+        self.ppt_note = tk.Label(top, text="", bg=CARD, fg=MUTED, font=(UI_FONT, 10), wraplength=300)
+        end = self.btn(top, "End show", self.ppt_end)
+        layout_btn = self.btn(top, "Customize Layout", self.customize_ppt_remote_layout)
+        previous = self.btn(top, "◀ Previous", self.ppt_previous)
         self.ppt_next_btn = self.btn(top, "Next ▶", self.ppt_next, primary=True)
-        self.ppt_next_btn.pack(side="right", padx=4)
-        self.btn(top, "Customize Layout", self.customize_ppt_remote_layout).pack(side="right", padx=4)
-        self.btn(top, "End show", self.ppt_end).pack(side="right", padx=4)
+        flow(top, [title, self.ppt_position, self.ppt_note, end, layout_btn, previous, self.ppt_next_btn],
+             right=4, pady=5)
+        self.ppt_narrow = False
+
+        def watch_width(e):
+            if e.widget is win and (e.width < 700) != self.ppt_narrow:
+                self.ppt_narrow = e.width < 700
+                self.apply_ppt_remote_layout(self.settings.get("ppt_remote_layout"), save=False)
+        win.bind("<Configure>", watch_width)
 
         body = self.ppt_body = tk.PanedWindow(win, orient="horizontal", bg=BG, sashwidth=8, sashrelief="flat", opaqueresize=True)
         body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -6286,7 +6443,14 @@ class App:
                     panes.remove(widget)
                 except tk.TclError:
                     pass
-            if layout == "presenter":
+            if getattr(self, "ppt_narrow", False):   # phone width: stack everything
+                body.configure(orient="vertical")
+                panes.configure(orient="vertical")
+                panes.add(self.ppt_next_frame, minsize=80, height=120, stretch="never")
+                panes.add(self.ppt_gal_frame, minsize=100, stretch="always")
+                body.add(self.ppt_left, minsize=120, height=200, stretch="always")
+                body.add(self.ppt_right, minsize=200, stretch="always")
+            elif layout == "presenter":
                 body.configure(orient="horizontal")
                 panes.configure(orient="vertical")
                 panes.add(self.ppt_next_frame, minsize=100, height=190, stretch="never")
@@ -6690,6 +6854,7 @@ class App:
 
     def refresh(self):
         self.close_all()
+        ndi_output.stop_all(self)
         try:
             self.sct.close()
         except Exception:
@@ -6847,7 +7012,7 @@ class App:
                         w._fs, w._fs_t = w.is_fullscreen(), now
                     ok = w._fs
                     active = {"timer": "Timer", "black": "Black", "message": "Message", "media": "Media",
-                              "lyrics": "Lyrics", "mirror": "Copy of"}.get(w.mode)
+                              "lyrics": "Lyrics", "scripture": "Bible", "mirror": "Copy of"}.get(w.mode)
                     self.cfg(p["status"], text=f"{w.title}  •  {'Fullscreen ✔' if ok else 'Not fullscreen ✖'}",
                              fg=GOOD if ok else BAD)
                 elif self.ppt_ctl is not None and self.ppt_mon is not None and self.ppt_mon.idx == m.idx:
@@ -7114,6 +7279,109 @@ class App:
         except Exception:
             pass
 
+    # ---------- MIDI control ----------
+    def _midi_action(self, action):
+        """Run MIDI-triggered actions on Tk's main thread."""
+        def run():
+            try:
+                if action == "lyrics_next": self.lyrics_step(1)
+                elif action == "lyrics_previous": self.lyrics_step(-1)
+                elif action == "timer_toggle": self.toggle()
+                elif action == "timer_reset": self.reset()
+            except Exception as exc:
+                print("MIDI action:", exc)
+        try:
+            self.root.after(0, run)
+        except Exception:
+            pass
+
+    def open_midi_control(self):
+        if not hasattr(self, "midi"):
+            return
+        win = tk.Toplevel(self.root)
+        win.title("MIDI Control – Tanghal Deck")
+        win.configure(bg=CARD)
+        win.transient(self.root)
+        win.geometry("560x470")
+        win.minsize(500, 420)
+        pad = tk.Frame(win, bg=CARD)
+        pad.pack(fill="both", expand=True, padx=18, pady=16)
+        tk.Label(pad, text="MIDI CONTROL", bg=CARD, fg=FG, font=(UI_FONT, 15, "bold")).pack(anchor="w")
+        tk.Label(pad, text="Connect a MIDI keyboard or pad controller and assign its buttons to Tanghal Deck actions.",
+                 bg=CARD, fg=MUTED, wraplength=510, justify="left").pack(anchor="w", pady=(4, 14))
+        device = tk.StringVar()
+        status = tk.StringVar(value="Disconnected")
+        devices = midi_control.MIDIController.available_ports()
+        row = tk.Frame(pad, bg=CARD); row.pack(fill="x", pady=4)
+        combo = ttk.Combobox(row, textvariable=device, values=devices, state="readonly", width=20)
+        if devices: combo.current(0)
+        def refresh():
+            values = midi_control.MIDIController.available_ports()
+            combo["values"] = values
+            if values: combo.current(0)
+            else: device.set("")
+            status.set(f"Found {len(values)} MIDI input device(s)." if values else "No MIDI input devices found.")
+        def connect():
+            if not device.get():
+                status.set("Select a MIDI input device first."); return
+            ok, message = self.midi.connect(device.get())
+            status.set(message)
+            connect_btn.config(text="Disconnect" if ok else "Connect")
+        def toggle_connection():
+            if self.midi.port:
+                self.midi.disconnect(); status.set("Disconnected"); connect_btn.config(text="Connect")
+            else: connect()
+        connect_btn = self.btn(row, "Connect", toggle_connection, primary=True, small=True, width=11)
+        connect_btn.pack(side="right")                 # buttons are placed first so they are never squeezed
+        self.btn(row, "Refresh", refresh, small=True).pack(side="right", padx=6)
+        combo.pack(side="left", fill="x", expand=True)
+        tk.Label(pad, textvariable=status, bg=CARD, fg=MUTED, wraplength=510, justify="left").pack(anchor="w", pady=(6, 12))
+        tk.Label(pad, text="ACTION MAPPING", bg=CARD, fg=FG, font=(UI_FONT, 11, "bold")).pack(anchor="w", pady=(4, 6))
+        actions = {"Next lyrics slide": "lyrics_next", "Previous lyrics slide": "lyrics_previous",
+                   "Start / pause timer": "timer_toggle", "Reset timer": "timer_reset"}
+        action_var = tk.StringVar(value="lyrics_next")
+        action_box = ttk.Combobox(pad, state="readonly", values=list(actions.values()))
+        action_box.pack(fill="x", pady=3)
+        # Human-readable action labels in the selector.
+        action_box["values"] = list(actions.keys())
+        action_box.set("Next lyrics slide")
+        learned = tk.StringVar(value="No MIDI button learned yet")
+        tk.Label(pad, textvariable=learned, bg=CARD, fg=MUTED).pack(anchor="w", pady=6)
+        learn_state = {"active": False}
+        def learn_callback(key):
+            if learn_state["active"]:
+                chosen = actions.get(action_box.get(), "lyrics_next")
+                self.midi.assign(key, chosen)
+                learn_state["active"] = False
+                self.midi.learner = None
+                self.root.after(0, lambda: learned.set(f"Saved {key} → {action_box.get()}"))
+        def learn():
+            if not self.midi.port:
+                status.set("Connect a MIDI device before learning a button."); return
+            learn_state["active"] = True
+            self.midi.learner = learn_callback
+            learned.set("Waiting… press the MIDI button or key you want to assign.")
+        self.btn(pad, "Learn MIDI button", learn, primary=True).pack(anchor="w", pady=5)
+        mapping_frame = tk.Frame(pad, bg=CARD); mapping_frame.pack(fill="both", expand=True, pady=(8, 4))
+        tk.Label(mapping_frame, text="Saved mappings", bg=CARD, fg=FG, font=(UI_FONT, 10, "bold")).pack(anchor="w")
+        mapping_text = tk.Text(mapping_frame, height=5, bg=INPUT, fg=FG, relief="flat", wrap="word")
+        mapping_text.pack(fill="both", expand=True, pady=4)
+        def update_mappings():
+            mapping_text.delete("1.0", "end")
+            names = {v:k for k,v in actions.items()}
+            for key, value in sorted(self.midi.mappings.items()):
+                mapping_text.insert("end", f"{key}  →  {names.get(value, value)}\n")
+        update_mappings()
+        self.btn(pad, "Refresh mappings", update_mappings, small=True).pack(anchor="e")
+        def close():
+            self.midi.learner = None
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.update_idletasks()      # big enough for everything at any Windows scaling, within the screen
+        width = min(max(560, win.winfo_reqwidth()), win.winfo_screenwidth() - 40)
+        height = min(max(470, win.winfo_reqheight()), win.winfo_screenheight() - 100)
+        win.geometry(f"{width}x{height}")
+
     # ---------- settings dialog ----------
     def open_settings(self):
         if self.dialog is not None:
@@ -7131,11 +7399,17 @@ class App:
         dlg.transient(self.root)
         sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
         dlg.geometry(f"640x{min(760, sh - 120)}+{max(0, (sw - 640) // 2)}+40")
-        dlg.minsize(480, 380)
+        dlg.minsize(min(360, sw), min(380, sh - 80))
 
         bottom = tk.Frame(dlg, bg=BG)
         bottom.pack(side="bottom", fill="x", padx=12, pady=10)
-        page = ScrollFrame(dlg)
+        def rewrap(width, parent=None):
+            for w in (parent or page.inner).winfo_children():
+                if w.winfo_class() in ("Label", "Checkbutton") and int(str(w.cget("wraplength"))) > 0:
+                    w.config(wraplength=max(200, min(540, width - 80)))
+                rewrap(width, w)
+
+        page = ScrollFrame(dlg, on_width=lambda width: dlg.after_idle(rewrap, width))
         page.pack(fill="both", expand=True)
         self.wheel_targets[str(dlg)] = page.scroll
         c = page.inner
@@ -7443,8 +7717,10 @@ class App:
         draw()
 
     def quit(self):
+        ndi_output.stop_all(self)
         self.save_dashboard()                        # remembers the sizes you dragged
         self.remote.stop()
+        if hasattr(self, "midi"): self.midi.stop()
         self.preview.stop()
         self.stop_alarm()
         for owner in self._timer_bg_owners.values():

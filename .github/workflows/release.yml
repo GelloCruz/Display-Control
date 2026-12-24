@@ -39,7 +39,7 @@ jobs:
         shell: bash
         run: |
           python -m PyInstaller --noconfirm --clean --onedir --windowed --name DisplayControl --icon icon.ico \
-            --collect-all imageio_ffmpeg --collect-all soundcard --hidden-import pythoncom --hidden-import pywintypes \
+            --collect-all cyndilib --collect-all imageio_ffmpeg --collect-all soundcard --hidden-import pythoncom --hidden-import pywintypes \
             --hidden-import win32com --hidden-import win32com.client \
             --hidden-import win32gui --hidden-import win32con \
             --collect-submodules win32com --collect-all ffpyplayer \
@@ -47,6 +47,7 @@ jobs:
           cp README.md dist/DisplayControl/README.md
           cp RELEASE_NOTES.md dist/DisplayControl/RELEASE_NOTES.md
           cp icon.ico dist/DisplayControl/icon.ico
+          cp -r bibles dist/DisplayControl/_internal/bibles
 
       - name: Make the portable zip
         shell: pwsh
@@ -66,17 +67,10 @@ jobs:
           $hash = (Get-FileHash installer_output/TanghalDeck_Setup.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  TanghalDeck_Setup.exe" | Set-Content installer_output/TanghalDeck_Setup.exe.sha256 -Encoding ascii
 
-      # Copies installed before the rename only look for the old file name.
-      - name: Keep the old installer name for existing users
-        shell: pwsh
-        run: |
-          Copy-Item installer_output/TanghalDeck_Setup.exe installer_output/DisplayControl_Setup.exe
-          $hash = (Get-FileHash installer_output/DisplayControl_Setup.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  DisplayControl_Setup.exe" | Set-Content installer_output/DisplayControl_Setup.exe.sha256 -Encoding ascii
 
       - uses: actions/upload-artifact@v4
         with:
-          name: DisplayControl
+          name: TanghalDeck
           path: |
             installer_output/TanghalDeck_Setup.exe
             installer_output/TanghalDeck_Setup.exe.sha256
@@ -89,7 +83,6 @@ jobs:
           files: |
             installer_output/TanghalDeck_Setup.exe
             installer_output/TanghalDeck_Setup.exe.sha256
-            installer_output/DisplayControl_Setup.exe
-            installer_output/DisplayControl_Setup.exe.sha256
             TanghalDeck_Portable.zip
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false

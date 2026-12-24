@@ -96,10 +96,10 @@ document.documentElement.dataset.theme=t||(matchMedia("(prefers-color-scheme:dar
 <details><summary>Do I need PowerPoint?</summary><p>Only for slideshows. The other features work without it.</p></details>
 </div>
 </main>
-<footer>Tanghal Deck · <a href="https://github.com/GelloCruz/Display-Control">GitHub</a></footer>
+<footer>Tanghal Deck · <a href="https://github.com/GelloCruz/TanghalDeck">GitHub</a></footer>
 
 <script>
-var URL_DL="https://github.com/GelloCruz/Display-Control/releases/latest/download/TanghalDeck_Setup.exe";
+var URL_DL="https://github.com/GelloCruz/TanghalDeck/releases/latest/download/TanghalDeck_Setup.exe";
 function $(i){return document.getElementById(i)}
 document.querySelectorAll(".dl").forEach(function(a){a.href=URL_DL;a.onclick=function(){$("note").textContent="Download started. Open the installer when it finishes."}});
 $("theme").onclick=function(){var r=document.documentElement;r.dataset.theme=r.dataset.theme==="dark"?"light":"dark";try{localStorage.setItem("theme",r.dataset.theme)}catch(e){}};

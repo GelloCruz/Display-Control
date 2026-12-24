@@ -1,4 +1,9 @@
-﻿# 1.1.26
+# 1.1.27
+
+- Updater: corrected GitHub release lookup to use the TanghalDeck repository.
+- Updater: publishes the complete release notes to GitHub so the in-app What's New window shows the actual changes after updating.
+
+# 1.1.26
 
 - Navigation: Hide panel / Open panel button, remembered between sessions.
 - Camera & Live: uses NVIDIA hardware encoding when available.

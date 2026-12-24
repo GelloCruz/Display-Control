@@ -26,9 +26,14 @@ camera_settings.json
 lyrics_folders.json
 lyrics_style.json
 saved_lyrics.json
+my_bibles/
+scripture_style.json
 
 # saved media and local layout/test files
 lyrics_media/
 dashboard.json
 test_screens.json
 test_slide_*.png
+
+midi.json
+scripture_last.json

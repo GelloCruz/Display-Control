@@ -8,7 +8,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-REPOSITORY = "GelloCruz/Display-Control"
+REPOSITORY = "GelloCruz/TanghalDeck"
 RELEASE_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 SETUP_ASSET = "TanghalDeck_Setup.exe"
 CHECKSUM_ASSET = f"{SETUP_ASSET}.sha256"

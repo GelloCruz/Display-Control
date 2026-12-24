@@ -45,9 +45,9 @@ Publish releases with version tags (for example `v1.1.5`) so the updater can det
 2. Commit and push the changes to `main`.
 3. Create and push a new version tag (the next release after v1.1.4 is `v1.1.5`):
 ```
-git tag v1.1.5
+git tag v1.1.27
 git push origin main
-git push origin v1.1.5
+git push origin v1.1.27
 ```
 The **Build Windows installer** workflow builds the installer, packages the release notes, generates a SHA-256 checksum, and attaches the installer, checksum, and portable ZIP to the GitHub Release. The website in `docs/` always links to the newest release.
 
@@ -82,3 +82,10 @@ The Lyrics Background & Effects window now includes:
 - Both Background Visual Adjustments and Lyrics Animation & Timing include a **Default Settings** button to reset the current controls.
 - The color palette offers curated swatches inspired by the supplied color-wheel reference, a custom color dialog, and complementary/triadic/analogous color suggestions.
 - Font size includes quick presets from 24 to 120 while keeping the editable size field.
+
+
+## MIDI controller support
+
+Tanghal Deck supports MIDI input devices for hands-free control. Install dependencies with `pip install -r requirements.txt`, connect a MIDI controller, then open **MIDI Control** from the navigation panel. Choose the input device, click **Connect**, select an action, and click **Learn MIDI button** before pressing the physical MIDI button/key. Mappings are saved in `data/midi.json` (or the app data folder used by the installation).
+
+Available actions: next lyrics slide, previous lyrics slide, start/pause timer, and reset timer. MIDI sends control messages; it does not carry your instrument's audio.

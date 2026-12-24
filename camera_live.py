@@ -379,9 +379,15 @@ def encode_speed(size, bitrate, preset):
     return 3 / max(0.01, time.monotonic() - began)
 
 
-def recommend(camera_height):
+def recommend(camera_height, hardware=False):
     """Pick the best level that fits the specifications and passes a short speed test."""
     name, threads, memory = system_specs()
+    specs = f"{name}\n{threads} threads" + (f", {memory} GB RAM" if memory else "")
+    if hardware and threads >= 12 and not 0 < memory < 8:
+        # a strong processor plus the graphics card's encoder: full HD, whatever the camera size,
+        # because the displays shown in the video are full HD
+        return dict(profile="Custom", size="1080p", vbitrate="5500", preset="ultrafast", fps="30",
+                    stream_fps="30", abitrate="128", rate="48000", channels="Stereo"), specs
     limit = 1080
     if threads <= 4 or 0 < memory < 8:
         limit = 720
@@ -395,7 +401,6 @@ def recommend(camera_height):
             break
     values = dict(profile="Custom", size=size, vbitrate=bitrate, preset=preset, fps="30", stream_fps="30",
                   abitrate="128", rate="48000", channels="Stereo")
-    specs = f"{name}\n{threads} threads" + (f", {memory} GB RAM" if memory else "")
     return values, specs
 
 
