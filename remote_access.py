@@ -13,10 +13,13 @@ import queue
 import re
 import secrets
 import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+
+import remote_security
 
 PORT = 8765
 TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
@@ -34,8 +37,7 @@ def tailscale_ip():
 
 
 def allowed_client(ip):
-    address = ipaddress.ip_address(ip)
-    return address.is_loopback or address in TAILSCALE
+    return remote_security.client_is_allowed(ip)
 
 
 class Conflict(Exception):
@@ -142,7 +144,9 @@ def apply_style(app, media_dir, data):
     for other, _ in own:             # every song follows the new default
         del other["bg"]
     if song is not None and target != "all":
-        if target == "song":
+        if target == "default":
+            song.pop("bg", None)     # or its own background would keep hiding the new default
+        elif target == "song":
             song["bg"] = chosen
         else:
             song.pop("bg", None)
@@ -171,6 +175,19 @@ def apply_style(app, media_dir, data):
         app.draw_lyrics_manager_preview()
 
 
+_frames, _frame_lock = {}, threading.Lock()
+
+
+def cached_picture(app, mon):
+    """One capture per screen per 0.7 s, shared by every connected device."""
+    with _frame_lock:
+        at, data = _frames.get(mon.idx, (0, b""))
+        if time.monotonic() - at >= 0.7:
+            data = screen_picture(app, mon)
+            _frames[mon.idx] = (time.monotonic(), data)
+        return data
+
+
 def screen_picture(app, mon):
     """JPEG of a screen that is showing lyrics. Runs on a web server thread."""
     from PIL import Image
@@ -181,9 +198,9 @@ def screen_picture(app, mon):
         with (getattr(mss, "MSS", None) or mss.mss)() as sct:
             shot = sct.grab({"left": mon.left, "top": mon.top, "width": mon.w, "height": mon.h})
             frame = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-    frame.thumbnail((640, 640))
+    frame.thumbnail((1920, 1920), Image.BILINEAR, reducing_gap=2.0)
     out = io.BytesIO()
-    frame.save(out, "JPEG", quality=70)
+    frame.save(out, "JPEG", quality=82)
     return out.getvalue()
 
 
@@ -258,6 +275,22 @@ def apply_change(app, data):
         folders[:] = names
         raise ValueError("The main PC could not save the change.")
 
+    # what is on screen follows the change at once, no need to press Present again
+    if op in ("save_song", "delete_song"):
+        for idx, window in list(app.windows.items()):
+            shown = window.arg.get("song") if window.mode == "lyrics" else None
+            if shown is None:
+                continue
+            if not any(s is shown for s in app.lyrics_songs):
+                app.close_display(idx)              # the song on screen was deleted
+            elif op == "save_song" and shown is song:
+                pages = slides(song["lyrics"])
+                page = max(0, min(len(pages) - 1, window.lyrics_page))
+                window.arg.update(title=song["title"], pages=pages)
+                app.lyrics_page = window.lyrics_page = window._lyrics_anim_page = page
+                window._lyrics_anim_text, window._lyrics_transition = pages[page], None
+                window.draw_lyrics()
+
     # keep the main PC's selection on the same song, and do not move the page being presented
     index = lambda wanted: next((i for i, s in enumerate(app.lyrics_songs) if s is wanted), None)
     app.lyrics_selected_index = index(selected)
@@ -321,10 +354,163 @@ def state(app):
         screens.append({"idx": m.idx, "name": app.display_name(m), "here": bool(here and here.idx == m.idx),
                         "showing": showing, "preview": bool(window and window.mode != "mirror")})
     media = app.active_media()
-    return {"screens": screens,
+    bible = {}                # what each screen is showing, whether presented here or from the browser
+    for idx, window in app.windows.items():
+        if window.mode == "scripture":
+            slides, index = window.arg["slides"], window.arg["index"]
+            text, reference = slides[index]
+            bible[str(idx)] = {"text": text, "reference": reference, "index": index, "total": len(slides)}
+    return {"screens": screens, "bible": bible,
+            "ppt_layout": app.settings.get("ppt_remote_layout"),
             "timer": {"text": app.timer_text(), "running": app.running, "done": app.done},
             "media": os.path.basename(media.arg[0]) if media and media.player else "",
-            "ppt": {"slide": app.ppt_last_idx, "count": app.ppt_count} if ppt else None}
+            "ppt": {"slide": app.ppt_last_idx, "count": app.ppt_count,
+                    "name": os.path.basename(getattr(app, "ppt_path", "") or "")} if ppt else None}
+
+
+_bibles = {}        # path -> (modified time, books): reading them again would stall the video
+
+
+TIMER_BG_TYPES = (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".apng", ".mp4", ".m4v", ".mov",
+                  ".wmv", ".avi", ".mpg", ".mpeg", ".mkv", ".webm")
+
+
+def timer_info(app, media_dir):
+    """Everything the Timer section of the control window shows. Runs on the Tk thread."""
+    import timer_styles
+    left = app.end_at - time.time() if app.running else app.remaining
+    text = app.timer_text()
+    if app.done and app.settings.get("timer_overtime") == "Count up with + sign":
+        over = max(0, int(-left))
+        text = "+" + (f"{over // 3600}:{over % 3600 // 60:02}:{over % 60:02}" if over >= 3600
+                      else f"{over // 60:02}:{over % 60:02}")
+    files = sorted(p.name for p in media_dir.glob("*")
+                   if p.suffix.lower() in TIMER_BG_TYPES) if media_dir.is_dir() else []
+    button = "Pause" if app.running else "Resume" if 0 < app.total and app.remaining < app.total else "Start"
+    return {"text": text, "running": app.running, "done": app.done, "total": app.total, "button": button,
+            "style": app.settings.get("timer_style"), "color": app.settings.get("timer_color"),
+            "overtime": app.settings.get("timer_overtime"), "sound": bool(app.sound.get()),
+            "background": os.path.basename(app.settings.get("timer_bg_media") or ""), "files": files,
+            "styles": list(timer_styles.STYLES), "colors": list(timer_styles.COLORS),
+            "effects": list(timer_styles.EFFECTS)}
+
+
+def timer_look(app, media_dir, data):
+    """Style, color, time-up effect, background and alarm sound. Runs on the Tk thread."""
+    import timer_styles
+    key, value = data.get("key"), data.get("value")
+    choices = {"timer_style": timer_styles.STYLES, "timer_color": tuple(timer_styles.COLORS),
+               "timer_overtime": timer_styles.EFFECTS}
+    if key == "sound":
+        app.sound.set(bool(value))
+        app.sound_toggled()
+        return
+    if key == "timer_bg_media":
+        if value:
+            path = media_dir / os.path.basename(str(value))
+            if not path.is_file() or path.suffix.lower() not in TIMER_BG_TYPES:
+                raise ValueError("That file is no longer on the main PC.")
+            value = str(path)
+        else:
+            value = ""
+    elif key not in choices or value not in choices[key]:
+        raise ValueError("Unknown request.")
+    app.settings.set(key, value)
+    app.settings.save()
+    if key == "timer_bg_media":
+        app._timer_bg_path_last = None
+        app.refresh_timer_background_label()
+    for name, box in getattr(app, "timer_pickers", []):      # the lists on the main PC follow
+        if name == key:
+            box.set(value)
+    app.draw_timer(app.digits)
+
+
+def timer_picture(app):
+    """The timer exactly as the app draws it: an output showing it, else the control window preview."""
+    def find():
+        mon = next((w.mon for w in app.windows.values() if w.mode == "timer"), None)
+        if mon is not None:
+            return mon, None
+        face = app.digits
+        ui = sys.modules[type(app).__module__]
+        return None, ui.grab_hidden_window(face.winfo_id(), face.winfo_width(), face.winfo_height())
+    return find
+
+
+def bible_catalog(app):
+    """Load the same bundled and user-imported Bible versions used by Scripture Library."""
+    import scripture
+    ui = __import__(type(app).__module__, fromlist=["DATA_DIR"])
+    result = {}
+    user_dir = ui.DATA_DIR / "my_bibles"
+    for folder in (Path(__file__).parent / "bibles", user_dir):
+        if folder.exists():
+            for path in sorted(folder.glob("*.json")):
+                try:
+                    stamp = path.stat().st_mtime
+                    if _bibles.get(path, (None,))[0] != stamp:
+                        _bibles[path] = (stamp, scripture.read_bible(path))
+                    result[path.stem] = _bibles[path][1]
+                except Exception:
+                    continue
+    return result
+
+
+def bible_search(app, query, version="All versions"):
+    """Return bounded Bible search results without exposing local file paths."""
+    import scripture
+    bibles = bible_catalog(app)
+    if version and version != "All versions":
+        bibles = {version: bibles[version]} if version in bibles else {}
+    rows = scripture.search(bibles, str(query or "")[:160], limit=100)
+    return {"versions": ["All versions", *sorted(bible_catalog(app))],
+            "results": [{"version": n, "book": scripture.BOOKS[b], "chapter": c + 1,
+                         "verse": v + 1, "reference": f"{scripture.BOOKS[b]} {c + 1}:{v + 1}",
+                         "text": t} for n, b, c, v, t in rows[:100]]}
+
+
+def present_bible(app, data):
+    """Present a selected Bible passage on the chosen output, never exposing live controls."""
+    import scripture
+    mon = next((m for m in app.mons if m.idx == data.get("display")), None)
+    if mon is None:
+        raise Conflict("That screen is no longer connected.")
+    here = app.controller_monitor()
+    if here and here.idx == mon.idx:
+        raise ValueError("Choose an output screen, not the control screen.")
+    version = str(data.get("version") or "")[:80]
+    reference = str(data.get("reference") or "Bible passage")[:160]
+    text = str(data.get("text") or "").strip()[:12000]
+    if not text:
+        raise ValueError("Select a Bible verse first.")
+    bibles = bible_catalog(app)
+    slides, index = [(text, f"{reference} ({version})" if version else reference)], 0
+    # Match the desktop Scripture Library: selecting one verse presents its full chapter,
+    # with the selected verse active, so Previous/Next works naturally from mobile.
+    import scripture
+    match = re.fullmatch(r"(.+?)\s+(\d+):(\d+)", reference)
+    if version in bibles and match:
+        book = scripture.find_book(match.group(1))
+        chapter, verse = int(match.group(2)) - 1, int(match.group(3)) - 1
+        books = bibles[version]
+        if book is not None and book < len(books) and 0 <= chapter < len(books[book]):
+            verses = [(v, t) for v, t in enumerate(books[book][chapter]) if t]
+            slides = [(t, f"{scripture.BOOKS[book]} {chapter + 1}:{v + 1} ({version})") for v, t in verses]
+            index = next((i for i, (v, _) in enumerate(verses) if v == verse), 0)
+    ui = __import__(type(app).__module__, fromlist=["DATA_DIR"])
+    style = dict(scripture.DEFAULT_STYLE)
+    try:
+        style.update(json.loads((ui.DATA_DIR / "scripture_style.json").read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        pass
+    arg = {"slides": slides, "index": index, "style": style}
+    current = app.windows.get(mon.idx)
+    if current is not None and current.mode == "scripture" and current.exists():
+        current.arg = arg
+        current.redraw_scripture()
+    else:
+        app.show(mon, "scripture", arg)
 
 
 def control_app(app, data):
@@ -358,6 +544,23 @@ def control_app(app, data):
         getattr(app, "media_" + action)()
     elif op == "ppt" and action in ("next", "previous", "end"):
         getattr(app, "ppt_" + action)()
+    elif op == "ppt" and action == "goto":
+        if app.ppt_ctl is None:
+            raise ValueError("No PowerPoint presentation is running.")
+        app.ppt_goto(max(1, min(max(1, app.ppt_count), int(data.get("slide") or 1))))
+    elif op == "bible" and action == "next":
+        window = app.windows.get(data.get("display"))
+        if window is None or window.mode != "scripture": raise ValueError("No Bible passage is showing on that screen.")
+        window.step_scripture(1)
+    elif op == "bible" and action == "previous":
+        window = app.windows.get(data.get("display"))
+        if window is None or window.mode != "scripture": raise ValueError("No Bible passage is showing on that screen.")
+        window.step_scripture(-1)
+    elif op == "bible" and action == "close":
+        mon = next((m for m in app.mons if m.idx == data.get("display")), None)
+        if mon is None: raise Conflict("That screen is no longer connected.")
+        window = app.windows.get(mon.idx)
+        if window is not None and window.mode == "scripture": app.close_display(mon.idx)
     else:
         raise ValueError("Unknown request.")
 
@@ -388,13 +591,16 @@ class RemoteAccess:
         self.server = None
         self.error = ""
         self.jobs = queue.Queue()
+        self.security = remote_security.RemoteSecurity(data_dir / "remote_audit.log")
         try:
             self.config = json.loads(self.file.read_text(encoding="utf-8"))
             assert isinstance(self.config, dict)
         except Exception:
             self.config = {}
-        if len(str(self.config.get("key", ""))) < 16:
-            self.config["key"] = secrets.token_hex(8)
+        _, key_changed = remote_security.ensure_access_key(self.config)
+        if key_changed:
+            self.save_config()
+            self.security.audit("access_key_upgraded", "local")
         self.pump()
         if self.config.get("enabled"):
             self.start()
@@ -446,27 +652,43 @@ class RemoteAccess:
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Frame-Options", "DENY")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+                self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'")
                 self.end_headers()
                 self.wfile.write(body)
 
             def authorised(self):
-                given = self.headers.get("X-Key", "").strip().lower().encode()
-                if hmac.compare_digest(given, remote.config["key"].encode()):
+                ok, reason, retry = remote.security.authenticate(
+                    self.client_address[0], self.headers.get("X-Key", ""), remote.config["key"])
+                if ok:
                     return True
-                time.sleep(1)               # slows down guessing
                 self.close_connection = True   # a request body may be left unread
-                self.reply(401, {"error": "Wrong access key."})
+                if reason == "locked":
+                    self.send_response(429)
+                    self.send_header("Retry-After", str(retry))
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(b'{"error":"Too many failed attempts. Try again later."}')))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"Too many failed attempts. Try again later."}')
+                else:
+                    self.reply(401, {"error": "Wrong access key."})
                 return False
 
             def handle_request(self, work):
                 try:
                     if not allowed_client(self.client_address[0]):
+                        remote.security.audit("network_denied", self.client_address[0])
                         self.close_connection = True
                         return self.reply(403, {"error": "Connect through Tailscale."})
                     work()
                 except Conflict as e:
+                    remote.security.audit("remote_conflict", self.client_address[0], result="conflict")
                     self.reply(409, {"error": str(e)})
                 except Exception as e:
+                    remote.security.audit("remote_error", self.client_address[0], result=type(e).__name__)
                     self.close_connection = True
                     self.reply(400, {"error": str(e)})
 
@@ -477,7 +699,8 @@ class RemoteAccess:
                 kind = query.get("kind", [""])[0]
                 name = re.sub(r"[^\w .()-]", "_", os.path.basename(query.get("name", [""])[0]))[-80:].lstrip(". ")
                 stem, ext = os.path.splitext(name)
-                if kind not in FILE_TYPES or ext.lower() not in FILE_TYPES[kind] or not stem:
+                types = {**FILE_TYPES, "timer_bg": TIMER_BG_TYPES}.get(kind, ())
+                if ext.lower() not in types or not stem:
                     raise ValueError("That type of file cannot be used here.")
                 if not 0 < size <= MAX_UPLOAD:
                     raise ValueError("The file must be smaller than 500 MB.")
@@ -498,6 +721,7 @@ class RemoteAccess:
                     part.replace(target)
                 finally:
                     part.unlink(missing_ok=True)
+                remote.security.audit("media_uploaded", self.client_address[0], file_type=kind)
                 self.reply(200, {"name": target.name})
 
             def do_GET(self):
@@ -505,8 +729,20 @@ class RemoteAccess:
                     url = urlsplit(self.path)
                     if url.path == "/api/state":
                         if self.authorised():
-                            self.reply(200, remote.on_tk_thread(lambda: state(remote.app)))
+                            self.reply(200, remote.on_tk_thread(
+                                lambda: {**state(remote.app), "timer": timer_info(remote.app, remote.media_dir)}))
                         return
+                    if url.path == "/api/timer_face":
+                        if not self.authorised():
+                            return
+                        mon, image = remote.on_tk_thread(timer_picture(remote.app))
+                        if mon is not None:
+                            return self.reply(200, cached_picture(remote.app, mon), "image/jpeg")
+                        if image is None or image.getbbox() is None:     # minimized: nothing to copy
+                            return self.reply(404, {"error": "No preview."})
+                        out = io.BytesIO()
+                        image.save(out, "JPEG", quality=85)
+                        return self.reply(200, out.getvalue(), "image/jpeg")
                     if url.path == "/api/frame":
                         if not self.authorised():
                             return
@@ -520,7 +756,22 @@ class RemoteAccess:
                         mon = remote.on_tk_thread(lyrics_screen)
                         if mon is None:
                             return self.reply(404, {"error": "Nothing on that screen."})
-                        return self.reply(200, screen_picture(remote.app, mon), "image/jpeg")
+                        return self.reply(200, cached_picture(remote.app, mon), "image/jpeg")
+                    if url.path == "/api/slide":
+                        if not self.authorised():
+                            return
+                        n = int(parse_qs(url.query).get("n", ["0"])[0])
+                        big = bool(parse_qs(url.query).get("big"))
+                        slide = remote.on_tk_thread(lambda: None if big and n not in remote.app.ppt_hi_ready
+                                                    and not remote.app.exporter_failed else remote.app.get_slide(n))
+                        if slide is None:
+                            return self.reply(404, {"error": "Slide picture not ready."})
+                        small = slide.convert("RGB")
+                        side = 1920 if big else 320
+                        small.thumbnail((side, side))
+                        out = io.BytesIO()
+                        small.save(out, "JPEG", quality=75)
+                        return self.reply(200, out.getvalue(), "image/jpeg")
                     if self.path == "/":
                         self.reply(200, PAGE, "text/html; charset=utf-8")
                     elif self.path == "/icon.png":
@@ -546,18 +797,30 @@ class RemoteAccess:
                     if data.get("op") == "style_info":
                         return self.reply(200, remote.on_tk_thread(
                             lambda: style_info(remote.app, remote.media_dir, data)))
+                    if data.get("op") == "bible_search":
+                        result = bible_search(remote.app, data.get("query"), data.get("version"))   # only reads files
+                        return self.reply(200, result)
 
                     def change():
                         if data.get("op") == "style":
                             apply_style(remote.app, remote.media_dir, data)
                             return library(remote.app)
-                        if data.get("op") in ("screen", "timer", "media", "ppt"):
-                            control_app(remote.app, data)
+                        if data.get("op") in ("screen", "timer", "media", "ppt", "bible"):
+                            if data.get("op") == "bible" and data.get("action") == "present":
+                                present_bible(remote.app, data)
+                            elif data.get("op") == "timer" and data.get("action") == "look":
+                                timer_look(remote.app, remote.media_dir, data)
+                            else:
+                                control_app(remote.app, data)
                             return library(remote.app)
                         screen = data.get("op") in ("present", "step", "close")
                         (control_screen if screen else apply_change)(remote.app, data)
                         return library(remote.app)
-                    self.reply(200, remote.on_tk_thread(change))
+                    result = remote.on_tk_thread(change)
+                    remote.security.audit("remote_action", self.client_address[0],
+                                          operation=data.get("op", "unknown"),
+                                          action=data.get("action", ""), result="success")
+                    self.reply(200, result)
                 self.handle_request(work)
 
         class Server(ThreadingHTTPServer):
@@ -588,8 +851,9 @@ class RemoteAccess:
         self.save_config()
 
     def new_key(self):
-        self.config["key"] = secrets.token_hex(8)
+        self.config["key"] = remote_security.new_access_key()
         self.save_config()
+        self.security.audit("access_key_rotated", "local")
 
 
 # the app icon, shown on a phone's Home Screen
@@ -695,85 +959,52 @@ PAGE = r"""<!doctype html>
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <meta name="theme-color" content="#14161a">
 <link rel="apple-touch-icon" href="/icon.png"><link rel="icon" href="/icon.png">
-<title>Display Remote</title>
+<title>TanghalDeck Remote</title>
 <style>
-*{box-sizing:border-box}[hidden]{display:none!important}
-body{margin:0;font:15px "Segoe UI",system-ui,sans-serif;background:#14161a;color:#f1f2f4;padding:env(safe-area-inset-top) 0 0}
-input,textarea,select{width:100%;padding:10px;background:#0d0e11;color:#f1f2f4;border:0;font:16px inherit}
-button{min-height:44px;padding:8px 12px;background:#2b2f37;color:#f1f2f4;border:0;font:inherit;cursor:pointer}
-button.main{background:#ffd400;color:#14161a;font-weight:700}
-button:disabled{opacity:.45}
-.card{background:#1e2127;margin:8px;padding:10px}
-header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
-h1{font-size:21px;margin:0}
-header label{display:flex;align-items:center;gap:6px;color:#9aa1ad;font-size:13px}
-header select{width:auto;max-width:190px;padding:6px}
-.label{font-weight:700;margin:0 0 6px}
-.muted{color:#9aa1ad}
-#message{color:#ffd400;margin:0 12px;min-height:18px;font-size:14px}
-#preview{position:relative;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;text-align:center;white-space:pre-wrap;overflow:hidden;padding:6%;
- font-weight:700;font-size:clamp(17px,4.5vw,32px);text-shadow:2px 2px 0 #000;
- background:radial-gradient(120% 55% at 25% 75%,#d64b3c 55%,transparent 56%),radial-gradient(120% 60% at 85% 60%,#7c2b27 55%,transparent 56%),linear-gradient(#10091f 5%,#3b1412 20% 80%,#10091f)}
-#status{font-size:13px;margin:6px 0}
-#picture{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
-.wide{grid-column:1/-1}
-#fields{flex:1;overflow:auto;padding:10px}
-#fields label{display:block;margin:10px 0 3px}
-#fields input[type=range]{padding:0;accent-color:#ffd400}
-#fields input[type=color]{height:44px;padding:4px}
-#fields input[type=checkbox]{width:auto;margin-right:8px}
-#fields h3{margin:18px 0 0;border-bottom:1px solid #343942;font-size:15px}
-.controls{display:grid;grid-template-columns:1fr 1fr;gap:6px}
-#list{margin-top:8px;background:#0d0e11;padding-bottom:8px}
-.folder{display:flex;align-items:center;background:#2b313c;margin-top:4px}
-.folder b{flex:1;padding:11px 8px;cursor:pointer;overflow-wrap:anywhere}
-.folder button{background:none;font-size:13px;padding:6px 9px}
-.red{color:#ff7b7b}
-.song{display:flex;justify-content:space-between;gap:8px;background:#191c22;padding:11px 9px;margin-top:2px;font-weight:700;cursor:pointer;overflow-wrap:anywhere}
-.song.on{background:#ffd400;color:#171717}
-.inside{margin-left:14px}
-.slide{margin:6px 8px;padding:10px;background:#171a20;border:1px solid #a92727;white-space:pre-wrap;cursor:pointer;font-size:14px}
-.slide.on{background:#252a33;border-color:#ffd400}
-#actions{position:sticky;bottom:0;display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;background:#1e2127;padding:8px 8px calc(8px + env(safe-area-inset-bottom))}
-.overlay{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}
-.overlay>div{background:#14161a;width:100%;max-width:800px;height:94%;display:flex;flex-direction:column;border:1px solid #343942}
-.bar{display:flex;justify-content:space-between;align-items:center;background:#f3f3f3;color:#111;padding:0 0 0 12px}
-.bar button{background:none;color:#111;font-size:20px;width:48px}
-.body{flex:1;display:flex;flex-direction:column;padding:10px;min-height:0;gap:6px}
-.tools{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:#1e2127;padding:6px}
-#lyrics{flex:1;min-height:90px;resize:none}
-#note{color:#ffd400;font-size:13px}
-.foot{display:flex;justify-content:flex-end;gap:8px;background:#1e2127;padding:9px}
-#login{max-width:420px;margin:40px auto}
-#login input[type=checkbox]{width:auto;margin-right:8px}
-@media (min-width:800px){
- main{display:grid;grid-template-columns:340px minmax(0,1fr);align-items:start}
- #preview{width:min(100%,max(320px,calc((100vh - 340px) * 16 / 9)));margin:0 auto}
- #right{grid-column:2;grid-row:1;position:sticky;top:0}
- #left{grid-column:1;grid-row:1}
- #list{max-height:60vh;overflow:auto}
- .controls{grid-template-columns:repeat(4,1fr)}
+:root{color-scheme:dark;--bg:#0b1020;--panel:#141d31;--panel2:#1b2941;--line:#2b3a55;--text:#edf3ff;--muted:#91a2bd;--accent:#e5b84b;--accentText:#17130a;--danger:#ef7777;--good:#54c79a}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:radial-gradient(1000px 480px at 50% -220px,#263b60 0,transparent 70%),var(--bg);color:var(--text);font:15px "Segoe UI",system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+input,textarea,select{width:100%;padding:12px;background:#0c1425;color:var(--text);border:1px solid var(--line);border-radius:10px;font:inherit;min-height:44px}textarea{resize:vertical}button{min-height:44px;padding:10px 14px;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:10px;font:600 14px inherit;cursor:pointer;touch-action:manipulation}button:active{transform:translateY(1px)}button.main{background:var(--accent);color:var(--accentText);border-color:var(--accent);font-weight:800}button:disabled{opacity:.4;cursor:not-allowed}.card{background:linear-gradient(145deg,#17233a,#121b2d);border:1px solid var(--line);border-radius:16px;margin:10px;padding:14px;box-shadow:0 10px 30px #0002}header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}h1{font-size:21px;margin:0;letter-spacing:.2px}.muted{color:var(--muted)}.label{font-weight:750;margin:0 0 9px}.brand{display:flex;align-items:center;gap:10px}.brandmark{width:36px;height:36px;border-radius:11px;background:var(--accent);color:#17130a;display:grid;place-items:center;font-weight:900}#message{color:var(--accent);margin:0 14px;min-height:20px;font-size:13px}#login{max-width:440px;margin:10vh auto}.subhead{font-size:12px;color:var(--muted);letter-spacing:1.4px;text-transform:uppercase;font-weight:800}.tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin:10px}.tab{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:10px 4px;min-height:66px;background:#121d30}.tab span:first-child{font-size:20px}.tab.active{background:var(--accent);color:var(--accentText);border-color:var(--accent)}.panel{margin:10px}.panelhead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}.panelhead h2{font-size:18px;margin:0}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.wide{grid-column:1/-1}.controls{display:grid;grid-template-columns:1fr 1fr;gap:8px}#preview{position:relative;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;text-align:center;white-space:pre-wrap;overflow:hidden;padding:6%;font-weight:750;font-size:clamp(17px,4.5vw,32px);text-shadow:2px 2px 0 #000;background:linear-gradient(145deg,#172d4b,#321e32)}#status{font-size:13px;margin:8px 0}#picture{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}#list{margin-top:8px;background:#0c1425;padding:6px;border-radius:12px;max-height:50vh;overflow:auto}.folder{display:flex;align-items:center;background:#1b2941;margin-top:5px;border-radius:8px}.folder b{flex:1;padding:12px 9px;cursor:pointer;overflow-wrap:anywhere}.folder button{background:none;border:0}.song{display:flex;justify-content:space-between;gap:8px;background:#131e31;padding:12px 10px;margin-top:4px;font-weight:700;cursor:pointer;border-radius:8px}.song.on{background:var(--accent);color:#17130a}.inside{margin-left:12px}.slide{margin:6px 4px;padding:11px;background:#17243a;border:1px solid #344764;border-radius:9px;white-space:pre-wrap;cursor:pointer;font-size:14px}.slide.on{border-color:var(--accent)}#actions{position:sticky;bottom:0;display:grid;grid-template-columns:repeat(3,1fr);gap:7px;background:#0b1020ed;padding:10px 10px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--line)}.overlay{position:fixed;inset:0;background:#000b;display:flex;align-items:center;justify-content:center;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}.overlay>div{background:#101a2c;width:100%;max-width:800px;height:94%;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:16px;overflow:hidden}.bar{display:flex;justify-content:space-between;align-items:center;background:#1b2941;padding:8px 8px 8px 14px}.bar button{background:none;border:0;font-size:20px;width:48px}.body{flex:1;display:flex;flex-direction:column;padding:10px;min-height:0;gap:7px}.tools{display:grid;grid-template-columns:1fr 1fr;gap:7px;background:#121d30;padding:8px;border-radius:10px}#lyrics{flex:1;min-height:90px}#note{color:var(--accent);font-size:13px}.foot{display:flex;justify-content:flex-end;gap:8px;background:#121d30;padding:10px}.result{padding:12px;background:#1a2940;border:1px solid var(--line);border-radius:10px;margin:7px 0}.result button{margin-top:8px}.bigtime{font-size:clamp(38px,12vw,72px);font-weight:800;text-align:center;letter-spacing:2px;padding:20px 4px}.helper{font-size:12px;color:var(--muted);margin-top:7px}#fields{flex:1;overflow:auto;padding:10px}#fields label{display:block;margin:10px 0 3px}#fields input[type=range]{padding:0;accent-color:var(--accent)}#fields input[type=color]{height:44px;padding:4px}#fields input[type=checkbox]{width:auto;margin-right:8px}#fields h3{margin:18px 0 0;border-bottom:1px solid var(--line);font-size:15px}
+.timerscreen{background:#000;border-radius:12px;min-height:200px;display:flex;align-items:center;justify-content:center;overflow:hidden}#timerFace{width:100%;display:block}
+.timerbody{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;margin-top:10px;align-items:start}.step{display:flex;gap:4px;margin-top:4px}.step button{padding:0;min-width:34px}.step input{min-width:0;text-align:center;padding:8px 2px}.presets{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}.presets button{flex:1}
+@media(min-width:900px){.timerbody{grid-template-columns:minmax(0,1fr) 420px}}
+@media(max-width:520px){#timerPanel .grid3{grid-template-columns:1fr}}
+#pptStage{display:grid;grid-template-columns:minmax(0,1fr);grid-template-areas:"cur" "next" "gal"}#pptStage .card{min-width:0}#pptStage .cur{grid-area:cur}#pptStage .next{grid-area:next}#pptStage .gal{grid-area:gal}#pptStage .gal .slides{max-height:60vh;overflow:auto;padding:4px}#pptStage[data-layout=all_slides] .gal .slides{max-height:75vh}
+#pptLayoutList label{display:flex;gap:10px;align-items:flex-start;padding:9px 2px}#pptLayoutList input{width:auto;min-height:0;margin-top:3px}
+@media(min-width:700px){
+#pptStage[data-layout=presenter]{grid-template-columns:minmax(0,1fr) 340px;grid-template-areas:"cur next" "cur gal";grid-template-rows:auto 1fr;align-items:start}
+#pptStage[data-layout=current_next]{grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"cur next";align-items:start}
+#pptStage[data-layout=vertical]{grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"cur cur" "next gal";align-items:start}
+#pptStage[data-layout=current_next] .gal,#pptStage[data-layout=all_slides] .cur,#pptStage[data-layout=all_slides] .next,#pptStage[data-layout=top_grid] .next{display:none}
+#pptStage[data-layout=all_slides]{grid-template-areas:"gal"}
+#pptStage[data-layout=top_grid]{grid-template-areas:"cur" "gal"}
+#pptStage[data-layout=top_grid] .slides{grid-template-columns:repeat(5,minmax(0,1fr))}
 }
+@media(min-width:900px){#app{max-width:1180px;margin:auto}.tabs{grid-template-columns:repeat(4,160px);justify-content:start}.panel{max-width:100%}#lyricsPanel .lyrics-layout{display:grid;grid-template-columns:minmax(280px,360px) 1fr;gap:12px;align-items:start}#list{max-height:62vh}.controls{grid-template-columns:repeat(4,1fr)}}
 </style></head><body>
-<div id="login" class="card"><h1>SAVED LYRICS</h1><p class="muted">Connect to your main PC.</p>
-<input id="key" type="password" placeholder="Access key">
-<p><label><input id="remember" type="checkbox">Remember the key on this device (only if it is yours)</label></p>
-<button class="main" id="connect">Connect</button></div>
+<div id="login" class="card"><div class="brand"><div class="brandmark">T</div><div><h1>TanghalDeck Remote</h1><div class="muted">Secure presentation control</div></div></div><p class="muted">Connect to your TanghalDeck computer over your secure network.</p><input id="key" type="password" placeholder="Remote access key" autocomplete="current-password"><p><label><input id="remember" type="checkbox" style="width:auto;min-height:0"> Remember key on this device</label></p><button class="main" id="connect" style="width:100%">Connect</button></div>
 <div id="message"></div>
 <div id="app" hidden>
-<header class="card"><h1>SAVED LYRICS</h1><label>Presenting to <select id="display"></select></label></header>
-<main>
-<section id="right" class="card"><div class="label muted">PRESENTATION PREVIEW</div>
-<div id="preview"><span id="words"></span><img id="picture" alt="" hidden></div><div id="status" class="muted"></div>
-<div class="controls"><button id="prev">◀ Previous</button><button class="main" id="next">Next ▶</button>
-<button class="main" id="present">Present song</button><button id="close" class="red">Close screen</button>
-<button id="effects" class="wide">Background &amp; Effects</button></div></section>
-<section id="left" class="card"><div class="label">Find a song</div><input id="search">
-<button id="folder" style="width:100%;margin-top:8px">＋ New Folder</button><div id="list"></div></section>
-</main>
-<div id="actions"><button id="add">＋ New</button><button id="edit">Edit</button><button id="remove">Delete</button></div>
+<header class="card"><div class="brand"><div class="brandmark">T</div><div><h1>TanghalDeck Remote</h1><div class="muted" style="font-size:12px">Presentation control center</div></div></div><label class="muted" style="display:flex;align-items:center;gap:7px;font-size:13px">Output<select id="display" style="width:auto;max-width:180px"></select></label></header>
+<nav class="tabs" aria-label="Remote sections"><button class="tab active" data-tab="lyrics"><span>♫</span><span>Lyrics</span></button><button class="tab" data-tab="bible"><span>✝</span><span>Bible</span></button><button class="tab" data-tab="timer"><span>◷</span><span>Timer</span></button><button class="tab" data-tab="ppt"><span>▣</span><span>PowerPoint</span></button></nav>
+<section id="lyricsPanel" class="panel"><div class="card"><div class="panelhead"><div><div class="subhead">Song library</div><h2>Lyrics control</h2></div><button id="folder">＋ Folder</button></div><input id="search" placeholder="Search songs or lyrics"><div id="list"></div></div>
+<div class="card"><div class="subhead">On-screen control</div><div id="preview"><span id="words">Select a song to preview</span><img id="picture" alt="" hidden></div><div id="status" class="muted">Ready</div><div class="controls"><button id="prev">◀ Previous</button><button class="main" id="next">Next ▶</button><button class="main" id="present">Present song</button><button id="close" class="red">Close lyrics</button><button id="effects" class="wide">Background &amp; Effects</button></div></div>
+<div id="actions"><button id="add">＋ New song</button><button id="edit">Edit</button><button id="remove">Delete</button></div></section>
+<section id="biblePanel" class="panel" hidden><div class="card"><div class="panelhead"><div><div class="subhead">Scripture library</div><h2>Bible control</h2></div></div><div class="grid2"><input id="bibleQuery" placeholder="e.g. John 3:16 or love"><select id="bibleVersion"><option>All versions</option></select></div><button class="main" id="bibleSearch" style="width:100%;margin-top:8px">Search Bible</button><div id="bibleResults" style="margin-top:10px"></div></div><div class="card"><div class="subhead">Now presenting</div><h2 id="bibleLiveRef" style="margin:8px 0">Nothing presented</h2><div id="bibleLiveText" class="result muted" style="white-space:pre-wrap">No Bible passage is on screen.</div><img id="bibleLiveView" class="view" alt="Screen being presented" hidden><div id="bibleLiveInfo" class="muted"></div></div><div class="card"><div class="subhead">Selected passage</div><h2 id="bibleRef" style="margin:8px 0">No passage selected</h2><div id="bibleText" class="result muted">Search and select a verse to preview it here.</div><div class="controls"><button id="biblePrev">◀ Previous</button><button id="bibleNext">Next ▶</button><button class="main" id="biblePresent">Present passage</button><button id="bibleClose">Close Bible</button></div></div></section>
+<section id="timerPanel" class="panel" hidden><div class="card"><div class="subhead">Countdown control</div><h2>Timer</h2><div class="timerbody"><div class="timerscreen"><img id="timerFace" alt="Timer preview" hidden><div id="timerDisplay" class="bigtime">00:00</div></div><div>
+<div class="grid2"><button class="main" id="timerToggle">Start</button><button id="timerReset">Reset</button></div>
+<div class="grid3" style="margin-top:12px"><div class="muted">Hours<div class="step"><button data-step="-1" data-for="timerHours" aria-label="Less hours">−</button><input id="timerHours" type="number" inputmode="numeric" min="0" max="99" value="0"><button data-step="1" data-for="timerHours" aria-label="More hours">＋</button></div></div><div class="muted">Minutes<div class="step"><button data-step="-1" data-for="timerMinutes" aria-label="Less minutes">−</button><input id="timerMinutes" type="number" inputmode="numeric" min="0" max="59" value="0"><button data-step="1" data-for="timerMinutes" aria-label="More minutes">＋</button></div></div><div class="muted">Seconds<div class="step"><button data-step="-1" data-for="timerSeconds" aria-label="Less seconds">−</button><input id="timerSeconds" type="number" inputmode="numeric" min="0" max="59" value="0"><button data-step="1" data-for="timerSeconds" aria-label="More seconds">＋</button></div></div></div>
+<div class="presets"><button data-preset="60">1 min</button><button data-preset="300">5 min</button><button data-preset="600">10 min</button><button data-preset="1500">25 min</button><button data-preset="3600">1 hour</button></div>
+<div class="grid2"><label class="muted">Timer style<select id="timerStyle"></select></label><label class="muted">Timer color<select id="timerColor"></select></label><label class="muted wide">When time is up<select id="timerOvertime"></select></label><label class="muted wide">Timer background<select id="timerBg"></select></label></div>
+<div class="grid2" style="margin-top:8px"><button id="timerUpload">Browse…</button><button id="timerClear">Clear</button></div><input id="timerFile" type="file" accept="image/*,video/*,.mkv,.wmv,.apng" hidden>
+<p><label><input id="timerSound" type="checkbox" style="width:auto;min-height:0"> Alarm sound (plays on the main PC)</label></p>
+<div class="grid2"><button class="main" id="timerShow">Show timer on output</button><button id="timerHide">Close timer</button></div></div></div></div></section>
+<section id="pptPanel" class="panel" hidden><div class="card"><div class="panelhead"><div><div class="subhead">Slide show control</div><h2>PowerPoint</h2></div><button id="pptCustomize">▦ Customize Layout</button></div><div id="pptStatus" class="result muted">No PowerPoint presentation is currently running.</div><div class="grid3"><button id="pptPrev">◀ Previous</button><button class="main" id="pptNext">Next ▶</button><button id="pptEnd">End show</button></div><div class="grid2" style="margin-top:10px"><input id="pptGoTo" type="number" min="1" placeholder="Slide number"><button id="pptGo">Go to slide</button></div><div class="helper">Start a PowerPoint presentation on the main TanghalDeck computer first. This remote can then navigate it.</div></div><div id="pptStage" data-layout="presenter" hidden><div class="card cur"><div class="subhead">Current slide</div><img id="pptCur" class="view" alt="Current slide"></div><div class="card next"><div class="subhead">Next slide</div><img id="pptNextImg" class="view" alt="Next slide"><div id="pptLast" class="muted" hidden>Last slide</div></div><div class="card gal"><div class="subhead">All slides – tap to jump</div><div id="pptGrid" class="slides"></div></div></div></section>
 <p style="text-align:center"><button id="logout">Disconnect</button></p>
 </div>
+<div id="pptLayoutBox" class="overlay" hidden style="z-index:20"><div style="height:auto;max-height:94%;max-width:520px">
+<div class="bar"><b>Customize Layout</b><button id="pptLayoutX" aria-label="Close">✕</button></div>
+<div id="pptLayoutList" style="overflow:auto;padding:12px"></div>
+<div class="foot"><button id="pptLayoutCancel">Cancel</button><button class="main" id="pptLayoutApply">Apply layout</button></div></div></div>
 <div id="editor" class="overlay" hidden><div>
 <div class="bar"><b id="heading"></b><button id="x" aria-label="Close">✕</button></div>
 <div class="body"><b>Folder</b><select id="where"></select><b>Song title</b><input id="title">
@@ -896,7 +1127,12 @@ function drawList() {
   if (!list.children.length) list.append(el("div", "muted", "No saved songs found"));
 }
 function drawPreview() {
-  const now = live(), s = song(), list = s ? pages(s) : [];
+  const now = live();
+  if (now && !song()) {
+    const onAir = data.songs.find(x => x.title === now.title);
+    if (onAir) { selected = id(onAir); page = now.page; drawList(); }
+  }
+  const s = song(), list = s ? pages(s) : [];
   // while the selected song is on screen, follow the screen
   const state = now ? [$("display").value, now.title, now.page].join("|") : "";
   if (state !== seen) {
@@ -1085,6 +1321,7 @@ function buildForm() {
   const search = el("input", "", ""); search.id = "effectsearch"; search.oninput = fillEffects;
   add("Search effects (fire, gold, ocean…)", search);
   const effect = el("select", "", ""); effect.id = "f_effect"; add("Moving background effect", effect); fillEffects();
+  effect.onchange = () => { $("f_bg_media").value = $("f_image").value = ""; };
   fileChoice("bg_media", "Or your own video / GIF (replaces the effect)", "video/*,image/gif,image/webp,.mkv,.wmv");
   fileChoice("image", "Custom background image", "image/*");
   box("text_color", "Lyrics text color", "color"); box("title_color", "Song title color", "color");
@@ -1111,7 +1348,7 @@ function buildForm() {
   }));
 }
 $("effects").onclick = async () => {
-  lookSong = song() || null; say("Loading settings…");
+  lookSong = song() || (live() && data.songs.find(s => s.title === live().title)) || null; say("Loading settings…");
   try { look = await call("/api/change", {op: "style_info", old: lookSong}); }
   catch (e) { say(e.status ? e.message : "Cannot reach the main PC."); return; }
   say("");
@@ -1136,7 +1373,267 @@ $("setdefault").onclick = () => applyLook("default");
 $("usedefault").onclick = () => applyLook("clear");
 $("lookx").onclick = $("lookcancel").onclick = () => { $("look").hidden = true; };
 
+// ---- Remote workspace navigation ----
+let activeTab = "lyrics", biblePicked = null, remoteState = {};
+function setTab(name) {
+  activeTab = name;
+  for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.tab === name);
+  for (const section of ["lyrics", "bible", "timer", "ppt"]) $(section + "Panel").hidden = section !== name;
+}
+document.querySelectorAll(".tab").forEach(tab => tab.onclick = () => setTab(tab.dataset.tab));
+async function refreshRemoteState() {
+  if (!connected) return;
+  try {
+    remoteState = await call("/api/state");
+    const t = remoteState.timer || {};
+    drawTimer(t);
+    const p = remoteState.ppt;
+    $("pptStatus").textContent = p ? `${p.name || "PowerPoint"} · Slide ${p.slide} of ${p.count}` : "No PowerPoint presentation is currently running.";
+    $("pptPrev").disabled = $("pptNext").disabled = $("pptEnd").disabled = !p;
+    $("pptGo").disabled = !p;
+    drawBibleLive();
+    drawPptLayout();
+  } catch (e) { /* library polling displays connection errors */ }
+}
+// The screen that has a Bible passage: the chosen output if it has one, else whichever does.
+function bibleScreen() {
+  const live = remoteState.bible || {}, chosen = $("display").value;
+  return live[chosen] ? chosen : Object.keys(live)[0] || chosen;
+}
+function drawBibleLive() {
+  const idx = bibleScreen(), v = (remoteState.bible || {})[idx];
+  const screen = (remoteState.screens || []).find(s => String(s.idx) === idx);
+  $("bibleLiveRef").textContent = v ? v.reference : "Nothing presented";
+  $("bibleLiveText").textContent = v ? v.text : "No Bible passage is on screen.";
+  $("bibleLiveInfo").textContent = v ? `${screen ? screen.name : "Screen " + idx} · ${v.index + 1} of ${v.total}` : "";
+  $("biblePrev").disabled = $("bibleNext").disabled = $("bibleClose").disabled = !v;
+}
+$("display").addEventListener("change", drawBibleLive);
+
+const pptLayouts = [
+  ["presenter", "Presenter View — Current slide left, Next slide and All Slides right"],
+  ["current_next", "Current + Next — Two large side-by-side previews"],
+  ["all_slides", "Slide Overview — All Slides gallery fills the workspace"],
+  ["vertical", "Vertical Presenter — Current slide above Next and All Slides"],
+  ["top_grid", "Main + Slide Cards — Main slide on top, card grid below (5 per row)"]];
+// Kept on this device; until one is chosen it follows the layout set on the main PC.
+function pptLayout() {
+  const known = name => pptLayouts.some(l => l[0] === name);
+  const mine = localStorage.getItem("pptLayout");
+  return known(mine) ? mine : known(remoteState.ppt_layout) ? remoteState.ppt_layout : "presenter";
+}
+function drawPptLayout() {
+  $("pptStage").dataset.layout = pptLayout();
+  $("pptStage").hidden = !remoteState.ppt;
+}
+$("pptCustomize").onclick = () => {
+  $("pptLayoutList").textContent = "";
+  for (const [value, text] of pptLayouts) {
+    const label = el("label", "", ""), radio = document.createElement("input");
+    radio.type = "radio"; radio.name = "pptLayout"; radio.value = value; radio.checked = value === pptLayout();
+    label.append(radio, el("span", "", text)); $("pptLayoutList").append(label);
+  }
+  $("pptLayoutBox").hidden = false;
+};
+$("pptLayoutX").onclick = $("pptLayoutCancel").onclick = () => { $("pptLayoutBox").hidden = true; };
+$("pptLayoutApply").onclick = () => {
+  const picked = document.querySelector('input[name="pptLayout"]:checked');
+  if (picked) localStorage.setItem("pptLayout", picked.value);
+  $("pptLayoutBox").hidden = true; drawPptLayout();
+};
+async function remoteAction(body, success) {
+  try { await change(body, success); await refreshRemoteState(); }
+  catch (e) { say(e.message || "Remote command failed."); }
+}
+$("bibleSearch").onclick = async () => {
+  const q = $("bibleQuery").value.trim(); if (!q) { say("Enter a Bible reference or search term."); return; }
+  $("bibleResults").textContent = "Searching…";
+  try {
+    const found = await call("/api/change", {op:"bible_search", query:q, version:$ ("bibleVersion").value});
+    const versions = $("bibleVersion"), selectedVersion = versions.value;
+    versions.textContent = ""; found.versions.forEach(v => { const o=el("option","",v);o.value=v;versions.append(o); });
+    versions.value = found.versions.includes(selectedVersion) ? selectedVersion : "All versions";
+    const host = $("bibleResults"); host.textContent = "";
+    if (!found.results.length) { host.textContent = "No verses found. Try a reference such as John 3:16."; return; }
+    found.results.forEach((r) => {
+      const card=el("div","result",""); const title=el("b","",`${r.reference} · ${r.version}`);
+      const verse=el("div","",r.text); const pick=el("button","","Select verse");
+      pick.onclick=()=>{biblePicked=r;$("bibleRef").textContent=`${r.reference} (${r.version})`;$ ("bibleText").textContent=r.text;document.querySelectorAll("#bibleResults .result").forEach(x=>x.style.borderColor="var(--line)");card.style.borderColor="var(--accent)";};
+      card.append(title,verse,pick);host.append(card);
+    });
+    say(`${found.results.length} verse(s) found.`);
+  } catch(e) { $("bibleResults").textContent=e.message; }
+};
+$("bibleQuery").onkeydown=e=>{if(e.key==="Enter")$("bibleSearch").click();};
+$("biblePresent").onclick=()=>{if(!biblePicked){say("Select a Bible verse first.");return;}remoteAction({op:"bible",action:"present",display:Number($("display").value),version:biblePicked.version,reference:biblePicked.reference,text:biblePicked.text},"Bible passage presented.");};
+$("biblePrev").onclick=()=>remoteAction({op:"bible",action:"previous",display:Number(bibleScreen())},"Previous Bible slide.");
+$("bibleNext").onclick=()=>remoteAction({op:"bible",action:"next",display:Number(bibleScreen())},"Next Bible slide.");
+$("bibleClose").onclick=()=>remoteAction({op:"bible",action:"close",display:Number(bibleScreen())},"Bible display closed.");
+const timerIds = ["timerHours", "timerMinutes", "timerSeconds"];
+let timerTotal = null, timerFiles = "";
+function fillSelect(node, names, chosen) {
+  if (document.activeElement === node) return;
+  if (node.dataset.names !== JSON.stringify(names)) {
+    node.dataset.names = JSON.stringify(names); node.textContent = "";
+    for (const name of names) { const o = el("option", "", name || "No background selected"); o.value = name; node.append(o); }
+  }
+  node.value = chosen;
+}
+function drawTimer(t) {
+  $("timerDisplay").textContent = t.text || "00:00";
+  $("timerToggle").textContent = t.button || "Start";
+  if (!t.styles) return;
+  if (t.total !== timerTotal && !timerIds.includes(document.activeElement.id)) {
+    timerTotal = t.total;
+    [Math.floor(t.total / 3600), Math.floor(t.total % 3600 / 60), t.total % 60].forEach((n, i) => $(timerIds[i]).value = n);
+  }
+  fillSelect($("timerStyle"), t.styles, t.style);
+  fillSelect($("timerColor"), t.colors, t.color);
+  fillSelect($("timerOvertime"), t.effects, t.overtime);
+  const files = ["", ...new Set([...(t.background ? [t.background] : []), ...t.files])];
+  fillSelect($("timerBg"), files, t.background);
+  $("timerSound").checked = t.sound;
+}
+const timerAct = (body, done) => remoteAction({op: "timer", ...body}, done);
+const timerLook = (name, value) => timerAct({action: "look", key: name, value}, "Timer updated.");
+function sendTime() {
+  const [h, m, s] = timerIds.map((n, i) => Math.max(0, Math.min(i ? 59 : 99, parseInt($(n).value, 10) || 0)));
+  if (h * 3600 + m * 60 + s > 0) timerAct({action: "set", seconds: h * 3600 + m * 60 + s}, "Timer set.");
+}
+timerIds.forEach(n => $(n).onchange = sendTime);
+document.querySelectorAll("[data-step]").forEach(b => b.onclick = () => {
+  const input = $(b.dataset.for), top = Number(input.max);
+  input.value = ((parseInt(input.value, 10) || 0) + Number(b.dataset.step) + top + 1) % (top + 1);
+  sendTime();
+});
+document.querySelectorAll("[data-preset]").forEach(b => b.onclick = () => timerAct({action: "set", seconds: Number(b.dataset.preset)}, "Timer set."));
+$("timerToggle").onclick = () => timerAct({action: "toggle"}, "Timer updated.");
+$("timerReset").onclick = () => timerAct({action: "reset"}, "Timer reset.");
+$("timerStyle").onchange = e => timerLook("timer_style", e.target.value);
+$("timerColor").onchange = e => timerLook("timer_color", e.target.value);
+$("timerOvertime").onchange = e => timerLook("timer_overtime", e.target.value);
+$("timerBg").onchange = e => timerLook("timer_bg_media", e.target.value);
+$("timerClear").onclick = () => timerLook("timer_bg_media", "");
+$("timerSound").onchange = e => timerLook("sound", e.target.checked);
+$("timerUpload").onclick = () => $("timerFile").click();
+$("timerFile").onchange = async () => {
+  const file = $("timerFile").files[0]; if (!file) return;
+  say("Uploading " + file.name + "…");
+  try {
+    const r = await fetch("/api/upload?kind=timer_bg&name=" + encodeURIComponent(file.name), {method: "POST", headers: {"X-Key": key}, body: file});
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    await timerLook("timer_bg_media", j.name);
+  } catch (e) { say("Upload failed: " + e.message); }
+  $("timerFile").value = "";
+};
+$("timerShow").onclick = () => remoteAction({op: "screen", action: "timer", display: Number($("display").value)}, "Timer shown on output.");
+$("timerHide").onclick = () => {
+  const on = (remoteState.screens || []).find(s => String(s.idx) === $("display").value);
+  if (!on || on.showing !== "Timer") { say("The timer is not showing on the selected output."); return; }
+  remoteAction({op: "screen", action: "close", display: on.idx}, "Timer closed.");
+};
+// while the Timer tab is open: digits and picture twice a second
+async function timerTick() {
+  if (connected && !document.hidden && !$("timerPanel").hidden) {
+    try {
+      await refreshRemoteState();
+      const r = await fetch("/api/timer_face", {headers: {"X-Key": key}});
+      $("timerFace").hidden = !r.ok; $("timerDisplay").hidden = r.ok;
+      if (r.ok) {
+        const old = $("timerFace").src;
+        $("timerFace").src = URL.createObjectURL(await r.blob());
+        if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+      }
+    } catch (e) {}
+  }
+  setTimeout(timerTick, 500);
+}
+timerTick();
+$("pptPrev").onclick=()=>remoteAction({op:"ppt",action:"previous"},"Previous slide.");
+$("pptNext").onclick=()=>remoteAction({op:"ppt",action:"next"},"Next slide.");
+$("pptEnd").onclick=()=>remoteAction({op:"ppt",action:"end"},"PowerPoint show ended.");
+$("pptGo").onclick=()=>remoteAction({op:"ppt",action:"goto",slide:Number($("pptGoTo").value)},"PowerPoint slide selected.");
+setInterval(refreshRemoteState, 1500);
+
 setInterval(() => { if (connected && !busy && !document.hidden) load(); }, 3000);   // follow the main PC
 if (key) load();
+</script>
+<script>
+(() => {
+  const css = document.createElement("style");
+  css.textContent = ".view{width:100%;margin-top:8px;border-radius:8px;background:#000}.slides{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin-top:8px}.slides button{padding:4px;min-width:0}.slides img{width:100%;display:block}.slides .on{outline:3px solid #ffd400}";
+  document.head.append(css);
+  const views = [];
+  for (const [panel, label] of [["lyrics", "Lyrics"]]) {
+    const card = document.createElement("div"), button = document.createElement("button"),
+          img = document.createElement("img"), note = document.createElement("div");
+    card.className = "card"; button.textContent = "View " + label; img.className = "view"; img.hidden = true; note.className = "muted";
+    card.append(button, img, note); $(panel + "Panel").prepend(card);
+    const v = {panel, img, note, on: false}; views.push(v);
+    button.onclick = () => { v.on = !v.on; button.textContent = (v.on ? "Hide " : "View ") + label; if (!v.on) { img.hidden = true; note.textContent = ""; } };
+  }
+  const grid = $("pptGrid");
+  let big = "";                 // which current/next pictures are already loaded
+  const get = url => fetch(url, {headers: {"X-Key": key}});
+  async function show(img, url) {
+    const r = await get(url);
+    if (!r.ok) return false;
+    const old = img.src; img.src = URL.createObjectURL(await r.blob()); img.hidden = false;
+    if (old) URL.revokeObjectURL(old);
+    return true;
+  }
+  let deck = "";
+  async function slides() {
+    const ppt = (await (await get("/api/state")).json()).ppt;
+    const id = ppt ? ppt.name + ppt.count : "";
+    if (id !== deck) {
+      deck = id; grid.textContent = "";
+      for (let n = 1; ppt && n <= ppt.count; n++) {
+        const b = document.createElement("button"), img = document.createElement("img");
+        img.alt = "Slide " + n; b.append(img, String(n));
+        b.onclick = () => remoteAction({op: "ppt", action: "goto", slide: n}, "Slide " + n);
+        grid.append(b);
+      }
+    }
+    for (const [i, b] of [...grid.children].entries()) {
+      b.classList.toggle("on", i + 1 === ppt.slide);
+      const img = b.firstChild;
+      if (!img.src) await show(img, "/api/slide?n=" + (i + 1));
+    }
+    if (!ppt) { big = ""; return; }
+    const want = id + "|" + ppt.slide, last = ppt.slide >= ppt.count;
+    if (want !== big) {
+      if (last) $("pptNextImg").hidden = true;
+      $("pptLast").hidden = !last;
+      const cur = await show($("pptCur"), "/api/slide?big=1&n=" + ppt.slide);
+      const next = last || await show($("pptNextImg"), "/api/slide?big=1&n=" + (ppt.slide + 1));
+      if (cur && next) big = want;
+      else {                                // sharp pictures not ready: show the small ones meanwhile
+        if (!cur) await show($("pptCur"), "/api/slide?n=" + ppt.slide);
+        if (!next) await show($("pptNextImg"), "/api/slide?n=" + (ppt.slide + 1));
+      }
+    }
+  }
+  async function tick() {
+    try {
+      if (connected && !document.hidden) {
+        for (const v of views) if (v.on && !$(v.panel + "Panel").hidden) {
+          const ok = await show(v.img, "/api/frame?any=1&display=" + $("display").value);
+          v.note.textContent = ok ? "" : "Nothing is being presented on the selected screen.";
+          if (!ok) v.img.hidden = true;
+        }
+        if (!$("biblePanel").hidden) {
+          const on = !!(remoteState.bible || {})[bibleScreen()];
+          if (!on || !await show($("bibleLiveView"), "/api/frame?any=1&display=" + bibleScreen()))
+            $("bibleLiveView").hidden = true;
+        }
+        if (!$("pptPanel").hidden) await slides();
+      }
+    } catch (e) {}
+    setTimeout(tick, 1000);
+  }
+  tick();
+})();
 </script></body></html>
 """

@@ -14,6 +14,8 @@ Run every screen from one Windows app. Send a PowerPoint, a countdown timer, a m
 - Video, audio and image playback with a seek bar, 10 second back and forward, pause and resume from the same spot, loop, mute and volume
 - Dark, light or "Match Windows" theme, any installed font, and adjustable text size (Settings, Appearance)
 - Copy (mirror) one display onto another
+- Unified browser/mobile remote: connect from a computer, phone or tablet and use dedicated Lyrics, Bible, Timer and PowerPoint controls; the responsive interface supports touch input and can be added to a phone home screen
+- Remote permissions: the browser remote controls presentation content, timer and PowerPoint; Camera & Live and streaming controls are intentionally not exposed remotely and must be operated on the main TanghalDeck PC
 - Control another PC: on the PC to be controlled, click **Remote access** and turn it on; on the other, click **Control another PC** and paste the address and access key (both PCs need Tailscale)
 
 Lyrics and lyrics-background preferences are stored locally in `%APPDATA%\DisplayControl` when installed (`saved_lyrics.json` and `lyrics_style.json`), so they remain writable even when the app is installed under Program Files and survive app upgrades. When running from source, the files are stored beside the Python script. Existing files beside an older installed executable are read as a migration fallback.
@@ -89,3 +91,39 @@ The Lyrics Background & Effects window now includes:
 Tanghal Deck supports MIDI input devices for hands-free control. Install dependencies with `pip install -r requirements.txt`, connect a MIDI controller, then open **MIDI Control** from the navigation panel. Choose the input device, click **Connect**, select an action, and click **Learn MIDI button** before pressing the physical MIDI button/key. Mappings are saved in `data/midi.json` (or the app data folder used by the installation).
 
 Available actions: next lyrics slide, previous lyrics slide, start/pause timer, and reset timer. MIDI sends control messages; it does not carry your instrument's audio.
+
+
+## Diagnostics and support reports
+
+TanghalDeck writes local rotating logs to `%APPDATA%\DisplayControl\diagnostics` when installed (or the project folder's `diagnostics` directory when run from source). Unhandled main-thread, worker-thread and Tkinter callback exceptions are captured as local crash reports. No telemetry or crash report is uploaded automatically.
+
+To create a support report, open **Settings** and choose **Export diagnostics report…** under **Diagnostics & support**. The report includes application/runtime information, detected dependencies, active thread names, recent application logs and recent crash reports. It does not intentionally include settings files, song lyrics or media files. Review the report before sharing it.
+
+
+### Stability Batch 02
+
+- Fixed the Displays menu Refresh callback.
+- Added bounded shutdown waits for the main preview worker and audio input meter/listener workers.
+- Prevented duplicate main-window shutdown sequences.
+- Added source-level regression tests for these lifecycle and menu fixes.
+
+
+### Audio device recovery
+Microphone and desktop-audio capture workers retry the selected device after a capture failure, with a bounded backoff. The app keeps the selected device name and does not silently switch to a different input. Disconnect and reconnect messages appear in the Camera & Live status area. If a device remains unavailable, reconnect attempts continue until the channel is closed or the device becomes available again.
+
+
+### Camera and live-production recovery
+
+Camera & Live watches for camera-device changes in the Qt preview. If the selected camera is unplugged or reports a capture error, TanghalDeck retries that same camera when it becomes available again; it does not silently switch to a different camera. The legacy FFmpeg preview also retries capture failures with an increasing delay capped at 15 seconds. Retry timers are cancelled when their window closes. Encoder startup failures release the temporary local audio socket, and forced shutdown waits briefly for FFmpeg to exit.
+
+
+### Remote access security (Batch 05)
+
+- Remote access remains restricted to loopback and Tailscale IP addresses; it is not exposed as a public Internet service.
+- Access keys are 256-bit random values. Older shorter keys are upgraded automatically; existing remote devices must use the newly displayed key.
+- Five failed key attempts from one client address within five minutes trigger a ten-minute lockout.
+- Security audit events are stored locally in `remote_audit.log` (with rotation). The audit records event type, client address and limited action metadata; it does not record access keys, passwords, song lyrics or request bodies.
+- Use **Remote access → New key** to revoke the previous key on all browser and Windows remote clients.
+- Browser access is responsive and can be opened from a phone connected to the same Tailscale network. The browser and Windows remote client share the same administrator key.
+- The remote web page and Windows client currently expose the remote operations implemented by TanghalDeck's remote API. Camera/live-studio controls and other local-only functions are not all remotely exposed yet.
+- The HTTP address shown by TanghalDeck is intended for use only over Tailscale. Tailscale encrypts traffic between tailnet devices; do not port-forward this service or expose port 8765 directly to the Internet.

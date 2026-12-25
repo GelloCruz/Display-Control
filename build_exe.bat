@@ -21,7 +21,7 @@ if errorlevel 1 goto notk
 echo.
 echo [1/4] Installing build tools and packages...
 %PY% -m pip install --upgrade pip
-%PY% -m pip install mss pillow pywin32 ffpyplayer imageio-ffmpeg numpy "soundcard>=0.4.4" PySide6 cyndilib==0.1.4 pyinstaller
+%PY% -m pip install mss pillow pywin32 ffpyplayer imageio-ffmpeg numpy "soundcard>=0.4.4" "sounddevice>=0.5.1" PySide6 cyndilib==0.1.4 pyinstaller
 if errorlevel 1 goto pipfail
 
 echo.
@@ -29,7 +29,7 @@ echo [2/4] Building DisplayControl.exe (a few minutes)...
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 %PY% -m PyInstaller --noconfirm --clean --onedir --windowed --name DisplayControl --icon icon.ico ^
-  --collect-all cyndilib --collect-all imageio_ffmpeg --collect-all soundcard --hidden-import pythoncom --hidden-import pywintypes ^
+  --collect-all cyndilib --collect-all imageio_ffmpeg --collect-all soundcard --collect-all sounddevice --collect-all _sounddevice_data --hidden-import pythoncom --hidden-import pywintypes ^
   --hidden-import win32com --hidden-import win32com.client ^
   --hidden-import win32gui --hidden-import win32con ^
   --collect-submodules win32com --collect-all ffpyplayer ^

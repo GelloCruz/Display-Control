@@ -3,6 +3,7 @@ import atexit, collections, json, math, os, re, socket, subprocess, sys, threadi
 import tkinter as tk
 from tkinter import ttk, messagebox
 from pathlib import Path
+import asio_capture
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 
 PW, PH = 960, 540
@@ -85,6 +86,11 @@ def clock(seconds):
     return f"{t // 3600:02}:{t // 60 % 60:02}:{t % 60:02}"
 
 
+def preview_retry_delay(attempt):
+    """Bounded camera-preview retry delay in seconds (1.5, 3, 6, 12, then 15)."""
+    return min(1.5 * (2 ** max(0, int(attempt))), 15.0)
+
+
 # both pictures are stamped with the same PC clock, so neither one can fall behind the other
 CLOCK = "settb=1/1000000,setpts=RTCTIME"
 
@@ -143,6 +149,11 @@ def speakers():
     return result[0]
 
 
+def port_free(name):
+    """Windows may rename a device moved to another USB port: "Line (2- USB Audio)" is "Line (USB Audio)"."""
+    return re.sub(r"\(\s*\d+\s*-\s*", "(", name)
+
+
 def microphones():
     """Recording devices, listed the same way as Input Monitor. DirectShow names if that fails."""
     result = []
@@ -191,6 +202,13 @@ def amp_filter(numpy, name):
 
 class Channel:
     amp, amp_state = "", None
+    sources = {}                # strip's device name -> the Windows device picked for it with "Use device…"
+
+    @property
+    def source(self):
+        """The Windows device to open. self.name stays the same, so the strip keeps its settings."""
+        return self.name if self.loopback else self.sources.get(self.name, self.name)
+
 
     def apply_amp(self, numpy, data):
         """Soft distortion followed by a speaker-style tone curve."""
@@ -234,10 +252,38 @@ class Channel:
         self._lp_high = None
         self._gate_gain = 1.0
         self._comp_gain = 1.0
+        self.thread = None
+        self._stop_event = threading.Event()
+        self.reconnect_attempts = 0
+        self._recovering = False
         if self.alive:
-            threading.Thread(target=self.run, daemon=True).start()
+            self.thread = threading.Thread(target=self.run, name=f"audio-capture-{'desktop' if loopback else 'mic'}", daemon=True)
+            self.thread.start()
+
+    rig = None                  # guitar pedalboard (guitar_rig.Rig)
+
+    heard_at = None             # when the device last delivered sound
+    feeds = ()                  # (input number, channel): one capture shared by one strip per input
 
     def take(self, numpy, data):
+        self.heard_at = time.monotonic()
+        if self._recovering:
+            source = "Desktop audio" if self.loopback else "Microphone"
+            self.errors.append(f"{source} reconnected ({self.name}).")
+            self._recovering = False
+            self.reconnect_attempts = 0
+        if self.feeds:
+            if not self.alive:
+                return
+            data = numpy.asarray(data, dtype="float32")
+            data = data.reshape(len(data), -1)
+            self.count = data.shape[1]      # the app gives any new input its own strip
+            for index, child in self.feeds:
+                # An input the device no longer has goes quiet. It must never carry a neighbour's sound.
+                child.alive = index < data.shape[1]     # alive only once sound really arrives
+                if child.alive:
+                    child.take(numpy, data[:, index])
+            return
         # Some Windows audio drivers return mono even when stereo was requested.
         # Normalize every source to two channels before the mixer combines it.
         data = numpy.asarray(data, dtype="float32")
@@ -264,6 +310,8 @@ class Channel:
             left, right = numpy.abs(data).max(axis=0)
             if min(left, right) < 1e-4 and max(left, right) > 0.003:
                 data = numpy.repeat(data[:, [0 if left > right else 1]], 2, axis=1)
+        if self.rig and len(data):
+            data = self.rig.process(numpy, data)
         data = self.apply_amp(numpy, data) * self.gain
         # Constant-power style balance control; zero is bit-for-bit neutral.
         pan = max(-1.0, min(1.0, float(self.pan)))
@@ -501,72 +549,128 @@ class Channel:
             self._comp_gain = 1.0
         return numpy.asarray(data, dtype=numpy.float32)
 
+    @staticmethod
+    def retry_delay(attempt):
+        """Bounded reconnect backoff: 1, 2, 4, 8, then 10 seconds."""
+        return min(10.0, 2.0 ** max(0, int(attempt)))
+
     def run(self):
-        try:
-            import numpy
-            if self.loopback:
-                import soundcard                      # first: it fails if COM was already started
-                com_init()
-                device = soundcard.get_microphone(self.name, include_loopback=True)
-                with device.recorder(samplerate=48000, channels=2) as rec:
-                    while self.alive:
-                        self.take(numpy, rec.record(numframes=CHUNK))
-                return
-            # Prefer WASAPI via SoundCard for microphones. Unlike DirectShow, this
-            # captures from Windows' shared audio engine and avoids many USB/headset
-            # driver timestamp and buffer glitches. Capture small, steady 48 kHz blocks
-            # matching the mixer clock; keep DirectShow as a compatibility fallback.
-            import soundcard
-            com_init()
-            devices = soundcard.all_microphones(include_loopback=False)
-            wanted = self.name.casefold().strip()
-            device = next((d for d in devices if d.name.casefold().strip() == wanted), None)
-            if device is None:
-                # Device names can differ slightly between DirectShow and WASAPI.
-                # Use a unique normalized-name match only; never silently choose another mic.
-                normalize = lambda value: re.sub(r"[^a-z0-9]", "", value.casefold())
-                matches = [d for d in devices if normalize(d.name) == normalize(self.name)]
-                if len(matches) == 1:
-                    device = matches[0]
-            if device is not None:
-                try:
-                    with device.recorder(samplerate=48000, channels=max(2, device.channels)) as rec:
-                        while self.alive:
-                            data = rec.record(numframes=CHUNK)
-                            if data is None or len(data) == 0:
-                                continue
-                            self.take(numpy, data)
-                    return
-                except Exception as wasapi_error:
-                    if not self.alive:
-                        return
-                    self.errors.append(f"WASAPI microphone fallback ({self.name}): {wasapi_error}")
-            # DirectShow fallback for devices not exposed by WASAPI/SoundCard.
-            # Explicitly request 48 kHz stereo and use a moderate device buffer.
-            self.proc = subprocess.Popen(
-                [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-thread_queue_size", "512",
-                 "-f", "dshow", "-rtbufsize", "128M", "-audio_buffer_size", "50",
-                 "-i", "audio=" + self.name, "-vn", "-ac", "2", "-ar", "48000",
-                 "-f", "f32le", "pipe:1"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
-            while self.alive:
-                raw = self.proc.stdout.read(CHUNK * 8)
-                if len(raw) < CHUNK * 8:
+        """Keep a selected audio source alive across transient device/driver failures.
+
+        The selected device name is retained; recovery never silently switches to a
+        different microphone or speaker. Closing the channel cancels the retry loop.
+        """
+        while self.alive:
+            try:
+                self._capture_once()
+                if not self.alive:
                     break
-                self.take(numpy, numpy.frombuffer(raw, "<f4").reshape(-1, 2))
-            if self.alive:
+                # A capture backend returned unexpectedly while the channel is active.
+                raise RuntimeError("Audio capture ended unexpectedly")
+            except Exception as e:
+                if not self.alive:
+                    break
+                self.reconnect_attempts += 1
+                self._recovering = True
+                source = "Desktop audio" if self.loopback else "Microphone"
+                self.errors.append(
+                    f"{source} disconnected ({self.name}); retry {self.reconnect_attempts}: {e}"
+                )
+                self.ready = False
+                self.levels = [-60.0, -60.0]
+                self.chunks.clear()
+                delay = self.retry_delay(self.reconnect_attempts - 1)
+                # Event.wait makes shutdown responsive during the backoff period.
+                if self._stop_event.wait(delay):
+                    break
+            finally:
+                self._cleanup_process()
+
+    def _capture_once(self):
+        import numpy
+        if self.loopback:
+            import soundcard                      # first: it fails if COM was already started
+            com_init()
+            device = soundcard.get_microphone(self.name, include_loopback=True)
+            with device.recorder(samplerate=48000, channels=2) as rec:
+                while self.alive:
+                    self.take(numpy, rec.record(numframes=CHUNK))
+            return
+        if self.source.startswith(asio_capture.PREFIX):
+            asio_capture.capture(self.source, lambda: self.alive, lambda data: self.take(numpy, data))
+            return
+        # Prefer WASAPI via SoundCard for microphones. Unlike DirectShow, this
+        # captures from Windows' shared audio engine and avoids many USB/headset
+        # driver timestamp and buffer glitches. Capture small, steady 48 kHz blocks
+        # matching the mixer clock; keep DirectShow as a compatibility fallback.
+        import soundcard
+        com_init()
+        devices = soundcard.all_microphones(include_loopback=False)
+        wanted = self.source.casefold().strip()
+        device = next((d for d in devices if d.name.casefold().strip() == wanted), None)
+        if device is None:
+            # Device names can differ slightly between DirectShow and WASAPI.
+            # Use a unique normalized-name match only; never silently choose another mic.
+            normalize = lambda value: re.sub(r"[^a-z0-9]", "", port_free(value).casefold())
+            matches = [d for d in devices if normalize(d.name) == normalize(self.source)]
+            if len(matches) == 1:
+                device = matches[0]
+        if device is not None:
+            try:
+                with device.recorder(samplerate=48000, channels=max(2, device.channels)) as rec:
+                    while self.alive:
+                        data = rec.record(numframes=CHUNK)
+                        if data is None or len(data) == 0:
+                            continue
+                        self.take(numpy, data)
+                return
+            except Exception as wasapi_error:
+                if not self.alive:
+                    return
+                self.errors.append(f"WASAPI microphone fallback ({self.name}): {wasapi_error}")
+        # DirectShow fallback for devices not exposed by WASAPI/SoundCard.
+        self.proc = subprocess.Popen(
+            [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-thread_queue_size", "512",
+             "-f", "dshow", "-rtbufsize", "128M", "-audio_buffer_size", "50",
+             "-i", "audio=" + self.source, "-vn", "-ac", "2", "-ar", "48000",
+             "-f", "f32le", "pipe:1"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+        while self.alive:
+            raw = self.proc.stdout.read(CHUNK * 8)
+            if len(raw) < CHUNK * 8:
+                break
+            self.take(numpy, numpy.frombuffer(raw, "<f4").reshape(-1, 2))
+        if self.alive:
+            code = self.proc.poll()
+            reason = ""
+            if code is not None and self.proc.stderr:
                 reason = self.proc.stderr.read().decode("utf-8", "replace").strip()
-                self.errors.append(f"Microphone stopped: {reason[-200:]}")
-        except Exception as e:
-            source = "Desktop audio" if self.loopback else "Microphone"
-            self.errors.append(f"{source} capture failed ({self.name}): {e}")
-        finally:
-            self.close()
+            raise RuntimeError(f"DirectShow capture ended (exit={code}): {reason[-200:]}")
+
+    def _cleanup_process(self):
+        proc, self.proc = self.proc, None
+        if not proc:
+            return
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+        except Exception:
+            pass
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass
 
     def close(self):
         self.alive = False
-        if self.proc and self.proc.poll() is None:
-            self.proc.kill()
+        self._stop_event.set()
+        self._cleanup_process()
+        thread = self.thread
+        if thread and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=1.5)
 
 
 def one_pole(numpy, x, a, state):
@@ -962,6 +1066,8 @@ class CameraWindow:
         self.rec_label = indicator("● REC 00:00:00")
         self.live_label = indicator("◉ LIVE 00:00:00")
         self.seen, self.retries, self.note = set(), 0, ""
+        self.preview_retry_attempt, self.preview_retry_job = 0, None
+        self.closing = False
         self.recording = self.living = False
         self.speed = None
         self.watching = True
@@ -1475,6 +1581,13 @@ class CameraWindow:
         self.open_channel("spk")
         self.open_channel("mic")
         self.retries = 3
+        self.preview_retry_attempt = 0
+        if self.preview_retry_job is not None:
+            try:
+                self.win.after_cancel(self.preview_retry_job)
+            except tk.TclError:
+                pass
+            self.preview_retry_job = None
         if cams:
             self.start("preview")                    # the camera opens by itself
         else:
@@ -1496,6 +1609,13 @@ class CameraWindow:
         elif key in ("mic", "speaker"):
             self.open_channel("mic" if key == "mic" else "spk")
         elif key == "cam":
+            self.preview_retry_attempt = 0
+            if self.preview_retry_job is not None:
+                try:
+                    self.win.after_cancel(self.preview_retry_job)
+                except tk.TclError:
+                    pass
+                self.preview_retry_job = None
             if self.mode in ("record", "live") and self.proc:
                 self.status.config(text="The new camera is used after you press Stop.")
             else:
@@ -1711,6 +1831,9 @@ class CameraWindow:
                                          creationflags=NO_WINDOW | BUSY_PRIORITY)
         except Exception as e:
             self.status.config(text=f"Could not start: {e}")
+            if mode == "preview" and not self.closing:
+                self.mode = "preview"
+                self._schedule_preview_retry()
             return
         self.mode, self.since = mode, time.monotonic()
         self.pip = self.grab = self.picture = self.frame = None
@@ -1759,6 +1882,7 @@ class CameraWindow:
         self.stall, self.ticked = max(self.stall, now - self.ticked), now
         if self.frame:
             data, size = self.frame
+            self.preview_retry_attempt = 0
             self.frame = None
             self.picture = Image.frombytes("RGB", size, data)
             self.redraw()
@@ -1787,8 +1911,11 @@ class CameraWindow:
                 ch.levels = [max(-60, v - 2) for v in ch.levels]      # fall back when the sound stops
         if self.errors and self.proc:
             latest = self.errors[-1]
-            if "capture failed" in latest.lower() or "microphone stopped" in latest.lower():
+            lower = latest.lower()
+            if "disconnected" in lower or "capture failed" in lower or "microphone stopped" in lower:
                 self.status.config(text="Audio warning: " + latest[:180])
+            elif "reconnected" in lower:
+                self.status.config(text="Audio restored: " + latest[:180])
         if meters:
             self.show_progress()
         if self.proc and self.proc.poll() is not None:
@@ -1797,10 +1924,22 @@ class CameraWindow:
             self.close_screen()
             self.view.config(image="", text="Camera stopped")
             self.status.config(text="The camera or stream stopped: " + " ".join(list(self.errors)[-3:]))
-            if self.mode == "preview" and self.retries:      # a camera can need a moment to be free
-                self.retries -= 1
-                self.win.after(1500, lambda: self.proc or self.start("preview"))
+            if self.mode == "preview" and not self.closing:
+                self._schedule_preview_retry()
         self.win.after(10, self.tick)
+
+    def _schedule_preview_retry(self):
+        if self.closing or self.preview_retry_job is not None or self.proc:
+            return
+        delay = preview_retry_delay(self.preview_retry_attempt)
+        self.preview_retry_attempt += 1
+        self.status.config(text=f"Camera unavailable. Retrying in {delay:g} seconds…")
+        self.preview_retry_job = self.win.after(int(delay * 1000), self._retry_preview)
+
+    def _retry_preview(self):
+        self.preview_retry_job = None
+        if not self.closing and not self.proc and self.mode == "preview":
+            self.start("preview")
 
     def redraw_soon(self):
         """Follow the mouse at once, without waiting for the next camera frame."""
@@ -1877,7 +2016,11 @@ class CameraWindow:
                 proc.stdin.close()
                 proc.wait(timeout=5)
             except Exception:
-                proc.kill()
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
         try:
             self.close_screen()
         except tk.TclError:
@@ -1939,6 +2082,13 @@ class CameraWindow:
         if self.proc and self.mode in ("record", "live") and not messagebox.askyesno(
                 "Camera & Live", "Stop the recording or live stream?", parent=self.win):
             return
+        self.closing = True
+        if self.preview_retry_job is not None:
+            try:
+                self.win.after_cancel(self.preview_retry_job)
+            except tk.TclError:
+                pass
+            self.preview_retry_job = None
         self.stop()
         self.save()
         self.mixer.alive = self.watching = False

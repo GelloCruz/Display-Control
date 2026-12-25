@@ -20,13 +20,17 @@ import sys
 import tempfile
 import threading
 import time
+import diagnostics
 import tkinter as tk
+import types
 import remote_access
 import scripture
 import ndi_output
 import remote_client
 import lyrics_transfer
 import midi_control
+import stage_display
+import dashboard_menu
 from collections import OrderedDict
 from pathlib import Path
 from tkinter import font as tkfont
@@ -188,6 +192,12 @@ if getattr(sys, "frozen", False):  # keep user data writable and safe across app
 else:
     APP_DIR = Path(__file__).resolve().parent
     DATA_DIR = APP_DIR
+
+# Local-only diagnostics: rotating logs and crash reports; no telemetry is uploaded.
+try:
+    diagnostics.install(DATA_DIR, APP_VERSION if "APP_VERSION" in globals() else "unknown")
+except Exception as _diagnostics_error:
+    print("Diagnostics initialization failed:", _diagnostics_error)
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DEFAULT_SOUND = APP_DIR / "undertaker_entrance.mp3"
 NAMES_FILE = DATA_DIR / "display_names.json"
@@ -215,6 +225,12 @@ FORMAT_LABELS = {
     "image": "Images",
 }
 DEFAULT_SETTINGS = {
+    "lyrics_layout": "classic",   # Lyrics window arrangement and which parts are shown
+    "lyrics_show_songs": True,
+    "lyrics_show_slides": False,
+    "lyrics_show_stage": True,
+    "stage_monitor": 0,           # stage display for the singer; 0 = not chosen yet
+    "bible_stage_monitor": 0,     # the Scripture Library's own stage display
     "presentation_folder": "",
     "media_folder": "",
     "remember_last_folder": True,
@@ -1055,7 +1071,11 @@ def draw_moving_background(owner, cv, cfg, w, h, bg, photo_attr, shade=False, bo
         with borrow._lock:
             im = borrow._latest
         if im is not None:
-            im = ImageOps.fit(im, (w, h), RESAMPLE)
+            last = getattr(owner, photo_attr + "_fit", None)
+            if last is None or last[0] is not im or last[1] != (w, h):
+                last = (im, (w, h), ImageOps.fit(im, (w, h), RESAMPLE))
+                setattr(owner, photo_attr + "_fit", last)
+            im = last[2]
     else:
         src = getattr(owner, "_moving_bg", None)
         if src is None or src.path != path:
@@ -1230,6 +1250,47 @@ def mci_error_text(err):
         return f"MCI error {err}"
 
 
+def repaint_later(canvas):
+    """Windows leaves copies of text behind when scrolling fast: redraw the whole area once per frame."""
+    if sys.platform != "win32" or getattr(canvas, "_paint_job", None):
+        return
+
+    def paint():
+        canvas._paint_job = None
+        try:
+            canvas.update_idletasks()
+            import ctypes
+            from ctypes import wintypes
+            redraw = ctypes.windll.user32.RedrawWindow
+            redraw.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+            redraw(canvas.winfo_id(), None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)
+        except tk.TclError:                     # the window was closed meanwhile
+            pass
+    canvas._paint_job = canvas.after(15, paint)
+
+
+def smooth_scrollbar(canvas, bar):
+    """Many scrollbar drag moves become one scroll per frame."""
+    state = {"to": None, "job": None}
+
+    def move():
+        state["job"] = None
+        try:
+            canvas.yview("moveto", state["to"])
+            repaint_later(canvas)
+        except tk.TclError:
+            pass
+
+    def command(*args):
+        if args[0] != "moveto":                 # arrow and page clicks are applied at once
+            canvas.yview(*args)
+            return repaint_later(canvas)
+        state["to"] = args[1]
+        if state["job"] is None:
+            state["job"] = canvas.after(15, move)
+    bar.config(command=command)
+
+
 class ScrollFrame(tk.Frame):
     """A frame whose content scrolls vertically and always matches the window width."""
 
@@ -1246,15 +1307,25 @@ class ScrollFrame(tk.Frame):
         self.win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", self._canvas_configure)
+        smooth_scrollbar(self.canvas, self.vbar)
+        self._size_job = None
 
     def _canvas_configure(self, e):
-        self.canvas.itemconfigure(self.win, width=e.width)
+        if self._size_job is None:              # many resize events become one layout
+            self._size_job = self.after(30, self._fit_width)
+
+    def _fit_width(self):
+        self._size_job = None
+        width = self.canvas.winfo_width()
+        self.canvas.itemconfigure(self.win, width=width)
         if self.on_width:
-            self.on_width(e.width)
+            self.on_width(width)
+        repaint_later(self.canvas)
 
     def scroll(self, steps):
         if self.inner.winfo_reqheight() > self.canvas.winfo_height():
             self.canvas.yview_scroll(steps, "units")
+            repaint_later(self.canvas)
 
 
 class Dragger:
@@ -1303,6 +1374,162 @@ class Dragger:
             w.bind("<ButtonRelease-1>", release)
             w.bind("<Double-Button-1>", double)
         return bar
+
+
+class SectionGlide:
+    """Drag and drop look of the Audio Mixer, for the dashboard sections.
+
+    While dragging, the real dashboard is not rearranged (that is slow and froze the window). A canvas
+    covers it and only moves pictures of the sections; the real layout is applied once, on release."""
+
+    def __init__(self, app, key):
+        self.app, self.key = app, key
+        self.canvas = None
+
+    def lift(self, event):
+        app = self.app
+        view = app.page.canvas
+        vx, vy, vw, vh = view.winfo_rootx(), view.winfo_rooty(), view.winfo_width(), view.winfo_height()
+        shown = {k: w for k, w in app.sections.items() if w.winfo_ismapped()}
+        self.real = {k: (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+                     for k, w in shown.items()}
+        self.left, self.width = app.page.inner.winfo_rootx(), app.page.inner.winfo_width()
+        self.first = min(r[1] for r in self.real.values())
+        self.origin = (vx, max(vy, self.first))
+        self.height = vy + vh - self.origin[1]
+        self.scroll = 0.0
+        self.pictures, self.cache = {}, {}
+        try:
+            with (getattr(mss, "MSS", None) or mss.mss)() as sct:
+                for key, (x, y, w, h) in self.real.items():
+                    top, bottom = max(y, vy), min(y + h, vy + vh)
+                    left, right = max(x, vx), min(x + w, vx + vw)
+                    if right - left > 1 and bottom - top > 1:
+                        shot = sct.grab({"left": left, "top": top, "width": right - left, "height": bottom - top})
+                        picture = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                        self.pictures[key] = (picture, left - x, top - y)
+        except Exception as e:                  # no picture: plain named boxes are moved instead
+            print("Could not picture the dashboard:", e)
+
+        canvas = self.canvas = tk.Canvas(app.root, bg=BG, highlightthickness=0, cursor="fleur")
+        canvas.place(x=self.origin[0] - app.root.winfo_rootx(), y=self.origin[1] - app.root.winfo_rooty(),
+                     width=vw, height=self.height)
+        self.at = {k: list(r) for k, r in self.real.items()}     # where each box is drawn now
+        self.target = self.layout()
+        self.items = {k: canvas.create_image(0, 0, anchor="nw") for k in self.real if k != self.key}
+        self.slot = canvas.create_rectangle(0, 0, 0, 0, fill=PANEL, outline=ACCENT, width=3, dash=(8, 5))
+        self.name = canvas.create_text(0, 0, text=SECTIONS[self.key], fill=ACCENT_TXT, font=(UI_FONT, 13, "bold"))
+
+        # the copy that follows the mouse, made a little see-through
+        x, y, w, h = self.real[self.key]
+        whole = self.render(self.key, w, h)
+        scale = min(1.0, 460 / w, 380 / h)                       # small enough to see the targets
+        size = (max(1, int(w * scale)), max(1, int(h * scale)))
+        small = Image.blend(whole.resize(size, RESAMPLE), Image.new("RGB", size, BG), 0.15)
+        ImageDraw.Draw(small).rectangle((0, 0, size[0] - 1, size[1] - 1), outline=ACCENT, width=2)
+        self.photo = ImageTk.PhotoImage(small, master=canvas)
+        self.ghost_size = size
+        self.grip = (max(0, min(size[0], (event.x_root - x) * scale)),
+                     max(0, min(size[1], (event.y_root - y) * scale)))
+        self.ghost = canvas.create_image(event.x_root - self.grip[0] - self.origin[0],
+                                         event.y_root - self.grip[1] - self.origin[1],
+                                         anchor="nw", image=self.photo)
+        self.draw()
+
+    def render(self, key, width, height):
+        """The picture of one section, fitted to a box of this size."""
+        card = Image.new("RGB", (max(1, width), max(1, height)), CARD)
+        if key in self.pictures:
+            picture, dx, dy = self.pictures[key]
+            wide = max(1, picture.width + width - self.real[key][2])
+            card.paste(picture if wide == picture.width else picture.resize((wide, picture.height), RESAMPLE),
+                       (dx, dy))
+        else:                                    # it was off screen
+            ImageDraw.Draw(card).text((16, 12), SECTIONS[key], fill=FG)
+        return card
+
+    def layout(self):
+        """Where apply_dashboard will put the sections for the current order, without doing it."""
+        app = self.app
+        order = [k for k in app.order if k in self.real]
+        dock = lambda k: app.section_columns.get(k, "right")
+        x0, width, boxes = self.left, self.width, {}
+
+        def stack(keys, x, w, y):
+            for k in keys:
+                boxes[k] = (x, y, w, self.real[k][3])
+                y += self.real[k][3]
+            return y
+        if not app.fits_two_columns():
+            stack(order, x0, width, self.first)
+            return boxes
+        bottom = [k for k in order if dock(k) == "bottom"]
+        left = [k for k in order if k not in bottom and (dock(k) == "left" or k == "displays")]
+        right = [k for k in order if k not in bottom and k not in left]
+        if dock("displays") == "bottom":
+            side = width // 2
+        else:
+            side = min(app.side_width(), width // 2 + 100) if right else 0
+        end = max(stack(left, x0, width - side, self.first), stack(right, x0 + width - side, side, self.first))
+        if len(bottom) == 1:
+            stack(bottom, x0, width, end)
+        else:
+            half = (width - 10) // 2
+            stack(bottom[0::2], x0, half, end)
+            stack(bottom[1::2], x0 + width - half, half, end)
+        return boxes
+
+    def boxes(self):
+        """The drop targets, in screen coordinates."""
+        return {k: (x, y - self.scroll, w, h) for k, (x, y, w, h) in self.target.items()}
+
+    def draw(self):
+        ox, oy = self.origin
+        for key, (x, y, w, h) in self.at.items():
+            left, top = round(x - ox), round(y - oy - self.scroll)
+            w, h = self.target[key][2], self.target[key][3]
+            if key == self.key:
+                self.canvas.coords(self.slot, left + 6, top + 6, left + w - 6, top + h - 6)
+                self.canvas.coords(self.name, left + w // 2, top + min(h, self.height) // 2)
+                continue
+            if (key, w) not in self.cache:
+                self.cache[key, w] = ImageTk.PhotoImage(self.render(key, w, h), master=self.canvas)
+            self.canvas.itemconfigure(self.items[key], image=self.cache[key, w])
+            self.canvas.coords(self.items[key], left, top)
+        self.canvas.tag_raise(self.ghost)
+
+    def step(self, elapsed, pointer=None):
+        """One animation frame: every box covers part of the way to where it belongs."""
+        part = 1 - math.exp(-elapsed / 0.05)
+        for key, box in self.at.items():
+            box[0] += (self.target[key][0] - box[0]) * part
+            box[1] += (self.target[key][1] - box[1]) * part
+        if pointer:
+            px, py = pointer
+            ox, oy = self.origin
+            edge = -1 if py < oy + 30 else 1 if py > oy + self.height - 30 else 0
+            if edge:                             # scroll along near the edges
+                end = max(y + h for _x, y, _w, h in self.target.values())
+                self.scroll = max(min(0, self.first - oy), min(max(0, end - oy - self.height),
+                                                               self.scroll + edge * 900 * elapsed))
+            self.canvas.coords(self.ghost, px - self.grip[0] - ox, py - self.grip[1] - oy)
+        self.draw()
+
+    def land(self, part):
+        """Moves the copy into its slot. part goes from 0 to 1."""
+        if not hasattr(self, "from_"):
+            self.from_ = self.canvas.coords(self.ghost)
+        left, top = self.canvas.coords(self.slot)[:2]
+        x, y = self.from_
+        eased = 1 - (1 - part) ** 3
+        self.canvas.coords(self.ghost, x + (left - x) * eased, y + (top - y) * eased)
+
+    def drop(self):
+        if self.canvas is not None:
+            self.canvas.destroy()
+            self.canvas = None
+        self.__dict__.pop("from_", None)
+        self.pictures, self.cache = {}, {}
 
 
 def wrap_buttons(row, buttons):
@@ -1416,7 +1643,8 @@ class SeekBar(tk.Canvas):
 
 
 TEST_SIZES = {"Small (480\u00d7270)": (480, 270), "Medium (640\u00d7360)": (640, 360),
-              "Large (960\u00d7540)": (960, 540)}
+              "Large (960\u00d7540)": (960, 540), "HD (1280\u00d7720)": (1280, 720),
+              "Full HD (1920\u00d71080)": (1920, 1080)}
 
 
 def grab_hidden_window(hwnd, w, h):
@@ -2411,10 +2639,12 @@ class DisplayWindow:
         self._last_tick = began
         self.lyrics_phase += 0.045 * speed * step / 0.065     # same effect speed at any frame rate
         self.draw_lyrics()
-        # Target 60 FPS. Tk's event loop and the display's refresh rate remain the
-        # practical limits; schedule from frame start to avoid accumulating drift.
+        # Over a video, look for a new picture often; 60 FPS for text transitions; 30 FPS for the
+        # built-in effects, which redraw everything. The minimum wait keeps clicks and keys responsive
+        # when one frame takes longer than its time slot.
+        busy = getattr(self, "_lyrics_transition", None) is not None or getattr(self, "_still", None) is not None
         elapsed_ms = (time.time() - began) * 1000.0
-        wait = max(1, int(16.667 - elapsed_ms))
+        wait = max(8, int((16.667 if busy else 33.333) - elapsed_ms))
         self.lyrics_tick = self.win.after(wait, self.animate_lyrics)
 
     def refresh_lyrics(self):
@@ -2567,7 +2797,7 @@ class SlideExporter(threading.Thread):
                 target = next((n for n in want if 1 <= n <= self.count and n not in failed
                                and not os.path.exists(self.hi_path(n))), None)
                 if target:
-                    err = self._export(pres.Slides(target), self.hi_path(target), 1024, 576)
+                    err = self._export(pres.Slides(target), self.hi_path(target), 1920, 1080)
                     if err:
                         failed.add(target)
                     self.results.put(("hi", target, err))
@@ -2815,6 +3045,7 @@ class PreviewWorker(threading.Thread):
 
     SLOW, MOTION = 0.5, 1.0 / 60.0
     VIDEO = 1.0 / 60.0
+    BACKDROP = 1.0 / 10.0   # behind lyrics or a verse: grabbing the screen often makes the video drop frames
     HOLD = 1.5                    # keep the fast rate this long after the last change
 
     def __init__(self, app):
@@ -2841,8 +3072,12 @@ class PreviewWorker(threading.Thread):
             res, self.result = self.result, None
         return res
 
-    def stop(self):
+    def stop(self, timeout=2.0):
+        """Request shutdown and wait briefly for an in-progress screen grab to finish."""
         self.stop_flag.set()
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=max(0.0, float(timeout)))
+        return not self.is_alive()
 
     def _cursor(self):
         try:
@@ -2972,6 +3207,7 @@ def flow(box, items, right=0, gap=6, pady=3):
         box.config(width=natural, height=y - pady)
     box.bind("<Configure>", arrange, add="+")
     box.after_idle(arrange)
+    box.reflow = arrange        # call again when a label inside gets longer or shorter
     return arrange
 
 
@@ -2983,6 +3219,7 @@ def wrap_label(label, margin=8):
 class App:
     def __init__(self):
         self.root = tk.Tk()
+        diagnostics.install_tk_exception_handler(self.root)
         self.root.title("Tanghal Deck")
         self.settings = Settings(SETTINGS_FILE)
         apply_appearance(self.root, self.settings)
@@ -3049,6 +3286,7 @@ class App:
         self._timer_bg_owners = {}
         self._timer_bg_path_last = None
         self.lyrics_target = None
+        self.stages = {}        # "lyrics" / "scripture" -> the stage screen started from that window
         self.lyrics_page = 0
         self.lyrics_style = {"mode": "Praise", "background": "#10091f", "effect": "Praise - Revival Fire", "text_color": "#ffffff",
                              "title_color": "#ffd166", "font_size": 42, "font": "Segoe UI", "image": "",
@@ -3070,6 +3308,7 @@ class App:
         self._last_ptr = None
         self._ptr_dirty = True
         self.preview = PreviewWorker(self)
+        self._quitting = False
         self.build_ui()
         self.midi = midi_control.MIDIController(self._midi_action, DATA_DIR / "midi.json")
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -3101,6 +3340,9 @@ class App:
         if changed:
             cache.update(changed)
             widget.config(**changed)
+            reflow = getattr(widget.master, "reflow", None)
+            if reflow and "text" in changed:        # placed widgets keep their old width otherwise
+                widget.after_idle(reflow)
 
     def put_photo(self, p, img):
         ph = p.get("photo")
@@ -3171,11 +3413,12 @@ class App:
 
         def draw(*_):
             on = bool(var.get())
-            color = ACCENT if on else BTN_HOVER
+            green = on and BG == THEMES["black"]["BG"]     # True dark: green when on, like "Record while live"
+            color = "#22a55a" if green else ACCENT if on else BTN_HOVER
             c.delete("all")
             c.create_line(11, 11, 29, 11, width=18, capstyle="round", fill=color)
             x = 29 if on else 11
-            c.create_oval(x - 7, 4, x + 7, 18, width=0, fill=ON_ACCENT if on else "white")
+            c.create_oval(x - 7, 4, x + 7, 18, width=0, fill=ON_ACCENT if on and not green else "white")
 
         def flip(_=None):
             var.set(not var.get())
@@ -3216,11 +3459,13 @@ class App:
     def build_ui(self):
         r = self.root
         self.drag = Dragger(r)
+        self.gliding = False                        # a section is being dragged
         self.preview_h = self.timer_size = None     # sizes picked by dragging (None = automatic)
         self.media_extra = 0
         self.card_widths = {}
         self.section_columns = {"displays": "left", "timer": "right", "media": "right"}
         self.load_dashboard()
+        dashboard_menu.install(self, sys.modules[__name__])     # packed first: stays at the top
         self.page = ScrollFrame(r, on_width=self.on_page_width)
         self.page.pack(fill="both", expand=True)
         self.wheel_targets[str(r)] = self.page.scroll
@@ -3262,6 +3507,7 @@ class App:
             show_panel(show)
 
         toggle = self.btn(nav, "", toggle_panel, small=True)
+        self.toggle_nav_panel = toggle_panel
         self.nav_buttons = {}
         for label, key in (("Overview", "overview"), ("Displays", "displays"),
                            ("Timer", "timer"), ("Media", "media")):
@@ -3272,10 +3518,8 @@ class App:
                                ("Remote control", self.open_remote_control),
                                ("MIDI Control", self.open_midi_control)):
             extra.append(self.btn(nav, label, command, small=True))
-        ends.append(self.btn(nav, "Customize", self.open_customize, small=True))
-        ends.append(self.btn(nav, "Settings", self.open_settings, small=True))
         arrange_nav = flow(nav, lambda: [toggle] + (extra if self.settings.get("show_nav_panel") else []) + ends,
-                           right=2)
+                           right=0)
         show_panel(self.settings.get("show_nav_panel"))
 
         tk.Frame(c, bg=ACCENT, height=1).pack(fill="x", pady=(0, 10))
@@ -3851,8 +4095,6 @@ class App:
                         and self.section_columns.get(k, "right") == "right" for k in SECTIONS))
         return self.page_width - (self.side_width() if self.wide and has_side else 0)
 
-    def auto_timer_size(self):
-        return max(36, min(130, int((self.side_width() if self.wide else self.page_width) / 7)))
 
     def relayout(self):
         self._relayout_job = None
@@ -3964,64 +4206,21 @@ class App:
         self.tip.pack(pady=(0, 14))
 
     def bind_section_drag(self, key, handle):
-        """Dock dashboard sections with a live, colored drop-zone preview."""
+        """Drag a section header: a copy follows the mouse and the other sections slide aside."""
         handle.configure(cursor="fleur")
         for child in handle.winfo_children():
             try:
                 child.configure(cursor="fleur")
             except tk.TclError:
                 pass
-        state = {"start": None, "target": None, "zone": None, "overlay": None}
-
-        def hide_preview():
-            overlay = state.get("overlay")
-            if overlay is not None:
-                try:
-                    overlay.destroy()
-                except tk.TclError:
-                    pass
-            state["overlay"] = None
-
-        def preview(widget, zone):
-            hide_preview()
-            try:
-                x, y = widget.winfo_rootx(), widget.winfo_rooty()
-                w, h = max(80, widget.winfo_width()), max(60, widget.winfo_height())
-                if zone == "left":
-                    x, w = x, w // 2
-                elif zone == "right":
-                    x, w = x + w // 2, w - w // 2
-                elif zone == "top":
-                    h = h // 2
-                else:  # bottom docking preview
-                    y, h = y + h * 3 // 4, max(40, h // 4)
-                overlay = tk.Toplevel(self.root)
-                state["overlay"] = overlay
-                overlay.overrideredirect(True)
-                overlay.attributes("-topmost", True)
-                try:
-                    overlay.attributes("-disabled", True)  # keep the drag pointer events on the dashboard
-                except tk.TclError:
-                    pass
-                try:
-                    overlay.attributes("-alpha", 0.38)
-                except tk.TclError:
-                    pass
-                overlay.configure(bg=ACCENT)
-                overlay.geometry(f"{w}x{h}+{x}+{y}")
-                tk.Frame(overlay, bg=ACCENT, highlightthickness=4,
-                         highlightbackground=GOOD).pack(fill="both", expand=True)
-            except tk.TclError:
-                hide_preview()
+        glide = SectionGlide(self, key)
+        state = {"start": None, "dragging": False, "last": None, "moved_at": (0, 0), "when": 0.0,
+                 "job": None, "frame": 0.0}
 
         def locate(event):
-            visible = [k for k in self.order if k not in self.hidden and k != key]
-            for other in visible:
-                widget = self.sections[other]
-                if not widget.winfo_ismapped():
-                    continue
-                x, y = widget.winfo_rootx(), widget.winfo_rooty()
-                w, h = widget.winfo_width(), widget.winfo_height()
+            boxes = glide.boxes()
+            for other in [k for k in self.order if k in boxes and k != key]:
+                x, y, w, h = boxes[other]
                 if x <= event.x_root <= x + w and y <= event.y_root <= y + h:
                     rx = (event.x_root - x) / max(1, w)
                     ry = (event.y_root - y) / max(1, h)
@@ -4054,33 +4253,7 @@ class App:
                     return other, zone
             return None, None
 
-        def press(event):
-            state["start"] = (event.x_root, event.y_root)
-            state["target"] = state["zone"] = None
-            handle.configure(relief="raised")
-
-        def motion(event):
-            if state["start"] is None:
-                return
-            # Ignore an ordinary click; activate docking after a small drag threshold.
-            if abs(event.x_root - state["start"][0]) + abs(event.y_root - state["start"][1]) < 7:
-                return
-            target, zone = locate(event)
-            state["target"], state["zone"] = target, zone
-            if target:
-                preview(self.sections[target], zone)
-            else:
-                hide_preview()
-
-        def release(event):
-            if state["start"] is None:
-                return
-            state["start"] = None
-            handle.configure(relief="flat")
-            hide_preview()
-            target, zone = state["target"], state["zone"]
-            if target is None:
-                return
+        def move_to(target, zone):
             if zone in ("left", "right", "bottom"):
                 self.section_columns[key] = zone
             elif zone == "top":
@@ -4101,15 +4274,91 @@ class App:
                 target_index = self.order.index(target)
                 insert_at = target_index if zone == "top" else target_index + 1
                 self.order.insert(insert_at, key)
-            self.apply_dashboard()
-            self.layout_key = None
-            self.relayout()
+
+        def press(event):
+            if self.gliding:                    # the last drop is still settling
+                return
+            state.update(start=(event.x_root, event.y_root), dragging=False, last=None, when=0.0, moved_at=(0, 0))
+            handle.configure(relief="raised")
+            self.root.bind("<B1-Motion>", motion)
+            self.root.bind("<ButtonRelease-1>", release)
+            self.root.grab_set()
+
+        def motion(event):
+            if state["start"] is None or state["dragging"]:
+                return
+            # Ignore an ordinary click; activate docking after a small drag threshold.
+            if abs(event.x_root - state["start"][0]) + abs(event.y_root - state["start"][1]) < 7:
+                return
+            state.update(dragging=True, frame=time.monotonic())
+            self.gliding = True                 # screen previews pause, so the drag gets all the time
+            glide.lift(event)
+            frame()
+
+        def pointer():
+            return types.SimpleNamespace(x_root=self.root.winfo_pointerx(), y_root=self.root.winfo_pointery())
+
+        def settle(event):
+            target, zone = locate(event)
+            if target is None or (target, zone) == state["last"]:
+                return
+            # after a move the boxes shift under the mouse: wait, so they do not jump back and forth
+            x, y = state["moved_at"]
+            if state["when"] and (abs(event.x_root - x) + abs(event.y_root - y) < 30
+                                  or time.monotonic() - state["when"] < 0.18):
+                return
+            before = (list(self.order), dict(self.section_columns))
+            move_to(target, zone)
+            state["last"] = (target, zone)
+            if (self.order, self.section_columns) != before:
+                state.update(moved_at=(event.x_root, event.y_root), when=time.monotonic())
+                glide.target = glide.layout()
+
+        def frame():
+            now = time.monotonic()
+            elapsed, state["frame"] = now - state["frame"], now
+            event = pointer()
+            settle(event)
+            glide.step(elapsed, (event.x_root, event.y_root))
+            state["job"] = self.root.after(12, frame)
+
+        def land(began):
+            now = time.monotonic()
+            elapsed, state["frame"] = now - state["frame"], now
+            part = min(1.0, (now - began) / 0.16)
+            glide.step(elapsed)
+            glide.land(part)
+            if part < 1:
+                self.root.after(12, land, began)
+                return
+            try:
+                self.apply_dashboard()          # the real layout, once
+                self.layout_key = None
+                self.relayout()
+                self.root.update_idletasks()
+            finally:
+                glide.drop()
+                self.gliding = False
             self.save_dashboard()
+
+        def release(event):
+            if state["start"] is None:
+                return
+            state["start"] = None
+            self.root.unbind("<B1-Motion>")
+            self.root.unbind("<ButtonRelease-1>")
+            self.root.grab_release()
+            handle.configure(relief="flat")
+            if state["job"] is not None:
+                self.root.after_cancel(state["job"])
+                state["job"] = None
+            if not state["dragging"]:
+                return
+            state["dragging"] = False
+            land(time.monotonic())
 
         for widget in (handle, *handle.winfo_children()):
             widget.bind("<ButtonPress-1>", press, add="+")
-            widget.bind("<B1-Motion>", motion, add="+")
-            widget.bind("<ButtonRelease-1>", release, add="+")
 
     def open_customize(self):
         old = getattr(self, "customize_win", None)
@@ -4271,16 +4520,7 @@ class App:
         self.preview_h, self.card_widths = None, {}
         self.build_panels()
 
-    def set_timer_size(self, size):
-        self.timer_size = None if size is None else max(30, min(300, int(size)))
-        auto = self.auto_timer_size()
-        self.digits.config(height=int((self.timer_size or auto) * 1.7))
 
-    def set_media_extra(self, extra):
-        self.media_extra = max(0, min(80, int(extra)))
-        self.media_seek.config(height=26 + self.media_extra // 2)
-        for button in self.media_buttons.pack_slaves():
-            button.pack_configure(ipady=self.media_extra // 2)
 
     def fit_rows_soon(self, _=None):
         if self._rows_job is None:
@@ -4424,29 +4664,7 @@ class App:
                                       cur_ring=cur_ring, cur_poly=cur_poly, cur_vis=False,
                                       ratio=m.h / m.w)
 
-    # ---------- saved lyrics library ----------
-    def load_lyrics(self):
-        try:
-            source = LYRICS_FILE
-            legacy = APP_DIR / "saved_lyrics.json"
-            if not source.exists() and legacy.exists():
-                source = legacy
-            data = json.loads(source.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except Exception:
-            return []
 
-    def save_lyrics(self):
-        try:
-            LYRICS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(self.lyrics_songs, ensure_ascii=False, indent=2)
-            temp_file = LYRICS_FILE.with_suffix(".json.tmp")
-            temp_file.write_text(payload, encoding="utf-8")
-            temp_file.replace(LYRICS_FILE)
-            return True
-        except Exception as e:
-            messagebox.showerror("Saved Lyrics", f"Could not save lyrics.\n\n{e}", parent=self.root)
-            return False
 
     # ---------- lyric folders ----------
     # A song remembers its folder in its own "folder" field, so saved_lyrics.json stays a plain list.
@@ -4550,93 +4768,8 @@ class App:
             for widget in (row, label):
                 widget.bind("<Button-1>", lambda e: (self.toggle_folder(name), "break")[1])
 
-    # ---------- import / export ----------
-    def export_lyrics_menu(self):
-        menu = tk.Menu(self.lyrics_manager, tearoff=0)
-        song = self.selected_song()
-        if song:
-            menu.add_command(label=f"Selected song: {song.get('title', 'Song')}",
-                             command=lambda: self.export_lyrics([song], [], song.get("title", "Song")))
-        for name in self.lyrics_folders:
-            inside = [x for x in self.lyrics_songs if x.get("folder") == name]
-            menu.add_command(label=f"Folder: {name} ({len(inside)})",
-                             command=lambda n=name, i=inside: self.export_lyrics(i, [n], n))
-        menu.add_separator()
-        menu.add_command(label="Everything", command=lambda: self.export_lyrics(
-            self.lyrics_songs, self.lyrics_folders, "All lyrics"))
-        menu.tk_popup(*self.lyrics_manager.winfo_pointerxy())
 
-    def export_lyrics(self, songs, folders, name):
-        folders = list(folders) + [x["folder"] for x in songs if x.get("folder") and x["folder"] not in folders]
-        folders = list(dict.fromkeys(folders))
-        if not songs and not folders:
-            messagebox.showinfo("Export", "There are no songs to export.", parent=self.lyrics_manager)
-            return
-        path = filedialog.asksaveasfilename(
-            parent=self.lyrics_manager, title="Export lyrics", defaultextension=lyrics_transfer.EXTENSION,
-            initialfile=re.sub(r'[<>:"/\\|?*]', "-", name).strip() or "Lyrics",
-            filetypes=[("Lyrics export", "*" + lyrics_transfer.EXTENSION)])
-        if not path:
-            return
-        try:
-            self.lyrics_manager.configure(cursor="watch")
-            self.lyrics_manager.update_idletasks()
-            missing = lyrics_transfer.export_file(path, songs, folders, self.lyrics_style, SONG_BG_KEYS)
-        except Exception as e:
-            messagebox.showerror("Export", f"Could not export.\n\n{e}", parent=self.lyrics_manager)
-            return
-        finally:
-            self.lyrics_manager.configure(cursor="")
-        note = f"Exported {len(songs)} song(s).\n\n{path}"
-        if missing:
-            note += "\n\nThese background files were not found, so they are NOT included:\n" + "\n".join(missing[:8])
-        messagebox.showinfo("Export", note, parent=self.lyrics_manager)
 
-    def import_lyrics(self):
-        path = filedialog.askopenfilename(
-            parent=self.lyrics_manager, title="Import lyrics",
-            filetypes=[("Lyrics export", "*" + lyrics_transfer.EXTENSION), ("All files", "*.*")])
-        if not path:
-            return
-        try:
-            self.lyrics_manager.configure(cursor="watch")
-            self.lyrics_manager.update_idletasks()
-            incoming = lyrics_transfer.read_file(path, DATA_DIR / "lyrics_media")
-        except Exception as e:
-            messagebox.showerror("Import", f"Could not import this file.\n\n{e}", parent=self.lyrics_manager)
-            return
-        finally:
-            self.lyrics_manager.configure(cursor="")
-        # Text style and transitions are shared by all songs, so ask before replacing them.
-        use_style = not self.lyrics_songs or messagebox.askyesno(
-            "Import", "Also use the text style, transitions and default background from this file?\n\n"
-            "Yes: looks the same as on the other PC (this also affects songs already here).\n"
-            "No: keep this PC's settings. Imported songs still keep their own backgrounds.",
-            parent=self.lyrics_manager)
-        old_songs, old_folders = self.lyrics_songs, self.lyrics_folders
-        songs, folders, added, updated = lyrics_transfer.merge(old_songs, old_folders, incoming)
-        self.lyrics_songs, self.lyrics_folders = songs, folders
-        if not (self.save_lyrics() and self.save_folders()):
-            self.lyrics_songs, self.lyrics_folders = old_songs, old_folders
-            return
-        if use_style:
-            for key, value in {**incoming["style"], **incoming["default_bg"]}.items():
-                if key in lyrics_transfer.PROFILE_KEYS:
-                    self.lyrics_style.setdefault(key, {}).update(value)
-                else:
-                    self.lyrics_style[key] = value
-            try:
-                temp = LYRICS_STYLE_FILE.with_suffix(".json.tmp")
-                temp.write_text(json.dumps(self.lyrics_style, indent=2), encoding="utf-8")
-                temp.replace(LYRICS_STYLE_FILE)
-            except Exception as e:
-                messagebox.showerror("Import", f"Songs imported, but the style was not saved.\n\n{e}",
-                                     parent=self.lyrics_manager)
-        self.lyrics_open_folders.update(incoming["folders"])
-        self.refresh_lyrics_list()
-        self.refresh_lyrics_display()
-        self.draw_lyrics_manager_preview()
-        messagebox.showinfo("Import", f"Added {added} song(s), updated {updated}.", parent=self.lyrics_manager)
 
     def style_for(self, song):
         """The shared lyrics style, with this song's own background on top."""
@@ -4649,1273 +4782,102 @@ class App:
             style.update(song.get("bg") or {})
         return style
 
-    def selected_song(self):
-        i = getattr(self, "lyrics_selected_index", None)
-        return self.lyrics_songs[i] if i is not None and 0 <= i < len(self.lyrics_songs) else None
 
-    def open_lyrics_library(self, mon):
-        self.lyrics_target = mon
-        if self.lyrics_manager is not None:
-            try:
-                if self.lyrics_manager.winfo_exists():
-                    self.lyrics_manager.deiconify(); self.lyrics_manager.lift(); self.refresh_lyrics_list(); return
-            except tk.TclError: pass
-        win = self.lyrics_manager = tk.Toplevel(self.root)
-        win.title(f"Saved Lyrics – {self.display_name(mon)}")
-        win.update_idletasks()
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        ww, wh = min(1100, max(640, sw - 60)), min(760, max(440, sh - 90))
-        win.geometry(f"{ww}x{wh}+{max(0,(sw-ww)//2)}+{max(0,(sh-wh)//2)}")
-        win.minsize(min(360, ww), min(520, wh)); win.configure(bg=BG)
-        self.maximize(win)
-        win.protocol("WM_DELETE_WINDOW", win.withdraw)
-        head = tk.Frame(win, bg=CARD); head.pack(fill="x", padx=12, pady=12)
-        flow(head, [tk.Label(head, text="SAVED LYRICS", bg=CARD, fg=FG, font=(UI_FONT, 16, "bold")),
-                    tk.Label(head, text=f"Presenting to {self.display_name(mon)}", bg=CARD, fg=MUTED)],
-             right=1, pady=8)
-        body = tk.Frame(win, bg=BG); body.pack(fill="both", expand=True, padx=12, pady=(0,12))
-        # The bar between the two panels can be dragged to resize them.
-        panes = tk.PanedWindow(body, orient="horizontal", bg=BG, bd=0, sashwidth=8,
-                               sashrelief="flat", sashcursor="sb_h_double_arrow", opaqueresize=True)
-        panes.pack(fill="both", expand=True)
-        left = tk.Frame(panes, bg=CARD)
-        left.pack_propagate(False)
-        panes.add(left, width=max(220, min(360, int(ww * .36))), minsize=220, stretch="never")
-        tk.Label(left, text="Find a song", bg=CARD, fg=FG, font=(UI_FONT, 10, "bold")).pack(anchor="w", padx=10,pady=(10,4))
-        self.lyrics_search_var = tk.StringVar()
-        ent=tk.Entry(left,textvariable=self.lyrics_search_var,bg=INPUT,fg=FG,insertbackground=FG,relief="flat",font=(UI_FONT,11),width=28)
-        ent.pack(fill="x", padx=10,pady=(0,8)); ent.bind("<KeyRelease>",lambda e:self.refresh_lyrics_list())
-        # Scrollable saved-song accordion. Each expanded song reveals its lyric
-        # sections as individual cards, while preserving the existing JSON format.
-        self.lyrics_selected_index = None
-        # Start with every saved song collapsed. Users can expand a song
-        # manually when they want to browse its lyric sections.
-        self.lyrics_expanded_index = None
-        self._lyrics_accordion_initialized = True
-        self.btn(left, "＋ New Folder", self.new_folder, small=True).pack(fill="x", padx=10, pady=(0, 4))
-        transfer = tk.Frame(left, bg=CARD)
-        transfer.pack(fill="x", padx=8, pady=(0, 4))
-        for label, fn in (("Import…", self.import_lyrics), ("Export…", self.export_lyrics_menu)):
-            self.btn(transfer, label, fn, small=True).pack(side="left", padx=2, expand=True, fill="x")
-        list_shell = tk.Frame(left, bg=INPUT)
-        list_shell.pack(fill="both", expand=True, padx=10, pady=4)
-        self.lyrics_list_canvas = tk.Canvas(list_shell, bg=INPUT, highlightthickness=0, bd=0)
-        list_scroll = ttk.Scrollbar(list_shell, orient="vertical", command=self.lyrics_list_canvas.yview)
-        self.lyrics_list_canvas.configure(yscrollcommand=list_scroll.set)
-        list_scroll.pack(side="right", fill="y")
-        self.lyrics_list_canvas.pack(side="left", fill="both", expand=True)
-        self.lyrics_list_frame = tk.Frame(self.lyrics_list_canvas, bg=INPUT)
-        self._lyrics_list_window = self.lyrics_list_canvas.create_window(
-            (0, 0), window=self.lyrics_list_frame, anchor="nw")
-        def fit_lyrics_list_region(_e=None):
-            """Scroll region is never smaller than the visible area, so a short list stays at the
-            top instead of sliding into the middle when the mouse wheel is used."""
-            try:
-                c = self.lyrics_list_canvas
-                view_h = max(1, c.winfo_height())
-                content_h = self.lyrics_list_frame.winfo_reqheight()
-                c.configure(scrollregion=(0, 0, max(1, c.winfo_width()), max(content_h, view_h)))
-                if content_h <= view_h:
-                    c.yview_moveto(0)
-            except tk.TclError:
-                pass
 
-        def lyrics_list_wheel(steps):
-            try:
-                c = self.lyrics_list_canvas
-                if self.lyrics_list_frame.winfo_reqheight() > c.winfo_height():
-                    c.yview_scroll(steps, "units")
-            except tk.TclError:
-                pass
 
-        self.lyrics_list_frame.bind("<Configure>", fit_lyrics_list_region)
-        list_size = {"width": 0, "job": None}
-        def rewrap_list():                # song names and lyrics wrap to the new panel width
-            list_size["job"] = None
-            if self.lyrics_list_canvas.winfo_exists():
-                self.refresh_lyrics_list()
-        def on_list_resize(e):
-            self.lyrics_list_canvas.itemconfigure(self._lyrics_list_window, width=e.width)
-            fit_lyrics_list_region()
-            if e.width != list_size["width"]:
-                list_size["width"] = e.width
-                if list_size["job"]:
-                    win.after_cancel(list_size["job"])
-                list_size["job"] = win.after(150, rewrap_list)
-        self.lyrics_list_canvas.bind("<Configure>", on_list_resize)
-        self.wheel_targets[str(win)] = lyrics_list_wheel
-        actions=tk.Frame(left,bg=CARD)
-        actions.pack(fill="x",padx=8,pady=8,side="bottom",before=list_shell)   # keep visible when short
-        for label,fn in (("＋ New",self.new_lyric),("Edit",self.edit_lyric),("Delete",self.delete_lyric)):
-            self.btn(actions,label,fn,small=True).pack(side="left",padx=2,expand=True,fill="x")
-        right=tk.Frame(panes,bg=CARD)
-        panes.add(right, minsize=360, stretch="always")
-        tk.Label(right,text="PRESENTATION PREVIEW",bg=CARD,fg=MUTED,font=(UI_FONT,10,"bold")).pack(anchor="w",padx=12,pady=(12,5))
-        self.lyrics_preview=tk.Canvas(right,bg=self.lyrics_style.get("background","#081326"),highlightthickness=0,relief="flat",width=1,height=80)
-        self.lyrics_preview.pack(fill="both",expand=True,padx=12,pady=5)
-        self.lyrics_preview.bind("<Configure>",lambda e:self.draw_lyrics_manager_preview())
-        self._lyrics_preview_phase = 0.0
-        self._lyrics_preview_job = None
-        ctr=tk.Frame(right,bg=CARD); ctr.pack(fill="x",padx=12,pady=8)
-        controls = [
-            self.btn(ctr,"◀ Previous",lambda:self.lyrics_step(-1),small=True),
-            self.btn(ctr,"Next ▶",lambda:self.lyrics_step(1),small=True,primary=True),
-            self.btn(ctr,"Present song",self.present_selected_lyrics,small=True,primary=True),
-            self.btn(ctr,"Background & Effects",self.lyrics_background_settings,small=True)]
 
-        def arrange_controls(e):
-            columns = 4 if e.width >= 560 else 2
-            for c in range(4):
-                ctr.grid_columnconfigure(c, weight=1 if c < columns else 0,
-                                         uniform="lyric-actions" if c < columns else "")
-            for i, button in enumerate(controls):
-                button.grid(row=i // columns, column=i % columns, sticky="ew", padx=3, pady=2)
-        ctr.bind("<Configure>", arrange_controls)
-        ctr.pack_configure(side="bottom", before=self.lyrics_preview)     # never pushed off screen
 
-        def arrange_panes(e):
-            narrow = e.width < 700
-            if narrow == (str(panes.cget("orient")) == "vertical"):
-                if narrow:
-                    panes.paneconfigure(left, height=int(e.height * .55))
-                return
-            panes.configure(orient="vertical" if narrow else "horizontal")
-            if narrow:
-                panes.paneconfigure(left, minsize=220, height=int(e.height * .55))
-                panes.paneconfigure(right, minsize=200)
-            else:
-                panes.paneconfigure(left, minsize=220, width=max(220, min(360, int(e.width * .36))))
-                panes.paneconfigure(right, minsize=360)
-        panes.bind("<Configure>", arrange_panes)
-        self.refresh_lyrics_list()
-        self.animate_lyrics_manager_preview()
 
-    def draw_lyrics_manager_preview(self):
-        cv=getattr(self,"lyrics_preview",None)
-        if cv is None or not cv.winfo_exists(): return
-        cv.delete("all")
-        w,h=max(1,cv.winfo_width()),max(1,cv.winfo_height())
-        style=self.style_for(self.selected_song()); bg=style.get("background","#081326"); effect=style.get("effect","Aurora")
-        image_path=style.get("image","")
-        live = next((getattr(d, "_moving_bg", None) for d in self.windows.values() if d.mode == "lyrics"
-                     and all(d.arg.get("style", {}).get(k) == style.get(k) for k in SONG_BG_KEYS)), None)
-        media_drawn=draw_moving_background(self,cv,style,w,h,bg,"_lyrics_preview_media_photo", borrow=live)
-        if media_drawn: effect="None"
-        if not media_drawn:
-            cv.delete("movingbg")
-        if media_drawn:
-            pass
-        elif image_path and os.path.isfile(image_path):
-            try:
-                im=Image.open(image_path).convert("RGB"); scale=max(w/im.width,h/im.height)
-                im=im.resize((int(im.width*scale),int(im.height*scale)),RESAMPLE)
-                x=max(0,(im.width-w)//2); y=max(0,(im.height-h)//2); im=im.crop((x,y,x+w,y+h))
-                im=ImageEnhance.Brightness(im).enhance(max(0.0,float(style.get("brightness",100))/100.0))
-                im=ImageEnhance.Contrast(im).enhance(max(0.0,float(style.get("contrast",100))/100.0))
-                im=ImageEnhance.Color(im).enhance(max(0.0,float(style.get("saturation",100))/100.0))
-                blur_amount=max(0.0,float(style.get("softness",0))/25.0)
-                if blur_amount: im=im.filter(ImageFilter.GaussianBlur(radius=blur_amount))
-                opacity=max(0.0,min(1.0,float(style.get("effect_opacity",100))/100.0))
-                if opacity<1.0: im=Image.blend(Image.new("RGB",im.size,bg),im,opacity)
-                self._lyrics_preview_photo=ImageTk.PhotoImage(im); cv.create_image(0,0,image=self._lyrics_preview_photo,anchor="nw")
-            except Exception: cv.configure(bg=bg)
-        else: cv.configure(bg=LyricsEffectCanvas(cv,style,bg)._adjust(bg))
-        fx=LyricsEffectCanvas(cv,style,bg)
-        phase=getattr(self,"_lyrics_preview_phase",0.0)
-        mode=style.get("mode", "Praise")
-        if effect in ("Aurora","Moving waves"):
-            palette=(("#35104f","#741b55","#bd3e38","#5a1b72","#1c3b78") if mode == "Praise" else ("#102b4c","#183d62","#244c70","#172c50","#30466a"))
-            for j,color in enumerate(palette):
-                y=h*(.2+j*.15)+math.sin(phase+j)*h*.055
-                fx.create_oval(-w*.2,y-h*.18,w*1.2,y+h*.2,fill=color,outline="",stipple="gray50")
-        elif effect=="Light beams":
-            beam_color="#ffb347" if mode == "Praise" else "#9bc8f5"
-            for j in range(7):
-                x=j*w/6+math.sin(phase+j)*w*.08
-                fx.create_polygon(x-12,0,x+12,0,x+w*.10,h,x-w*.10,h,fill=beam_color,outline="",stipple="gray75")
-        elif effect=="Floating particles":
-            import random
-            if not getattr(self,"_lyrics_preview_particles",None):
-                self._lyrics_preview_particles=[(random.random(),random.random(),random.uniform(.5,2.0)) for _ in range(45)]
-            for x,y,r in self._lyrics_preview_particles:
-                yy=(y-phase*.012*r)%1; fx.create_oval(x*w-2,yy*h-2,x*w+2,yy*h+2,fill="#c5e5ff",outline="")
-        elif effect=="Starfield":
-            import random
-            if not getattr(self,"_lyrics_preview_particles",None):
-                self._lyrics_preview_particles=[(random.random(),random.random(),random.uniform(.5,3)) for _ in range(65)]
-            for x,y,r in self._lyrics_preview_particles:
-                rr=1+int((math.sin(phase*2+r)+1)*1.2); fx.create_oval(x*w-rr,y*h-rr,x*w+rr,y*h+rr,fill="#f1f6ff",outline="")
-        elif effect in ("Heavenly clouds", "Soft waves", "Purple and blue waves"):
-            cloud_colors = ("#d6e8ff", "#9dbbe8", "#718fc4") if effect == "Heavenly clouds" else (
-                ("#153b68", "#245a83", "#397aa0") if effect == "Soft waves" else ("#32105f", "#174b91", "#54218b"))
-            for j,color in enumerate(cloud_colors):
-                x=math.sin(phase*(.45+j*.12)+j*1.7)*w*.18; y=h*(.24+j*.25)+math.cos(phase+j)*h*.035
-                fx.create_oval(-w*.25+x,y-h*.17,w*.72+x,y+h*.17,fill=color,outline="",stipple="gray50")
-                fx.create_oval(w*.35-x,y-h*.12,w*1.25-x,y+h*.18,fill=color,outline="",stipple="gray50")
-        elif effect in ("Golden particles", "Floating bokeh", "Falling snow", "Fire embers"):
-            import random
-            if not getattr(self,"_lyrics_preview_particles",None):
-                self._lyrics_preview_particles=[(random.random(),random.random(),random.uniform(.6,2.4)) for _ in range(65)]
-            color={"Golden particles":"#ffd66b","Floating bokeh":"#b9d9ff","Falling snow":"#ffffff","Fire embers":"#ff7838"}[effect]
-            for x,y,speed in self._lyrics_preview_particles:
-                yy=((y+phase*speed*.012) if effect=="Falling snow" else (y-phase*speed*.009))%1
-                r=1.5+speed*(2.0 if effect=="Floating bokeh" else 1.0)
-                fx.create_oval(x*w-r,yy*h-r,x*w+r,yy*h+r,fill=color,outline="",stipple="gray50" if effect=="Floating bokeh" else "")
-        elif effect in ("Worship lights", "Light rays"):
-            colors=("#ffd166","#fff0b3","#e7a83e") if effect=="Worship lights" else ("#b9d9ff","#ffffff","#8ebcff")
-            for j in range(5):
-                x=w*(.12+j*.19)+math.sin(phase*.7+j)*w*.09
-                fx.create_polygon(x-7,0,x+7,0,x+w*.12,h,x-w*.12,h,fill=colors[j%len(colors)],outline="",stipple="gray75")
-        elif effect=="Glowing cross":
-            cx,cy=w*.5,h*.48; glow="#f6d98a" if mode=="Praise" else "#c7ddff"
-            fx.create_rectangle(cx-10,cy-h*.22,cx+10,cy+h*.23,fill=glow,outline="",stipple="gray75")
-            fx.create_rectangle(cx-w*.12,cy-h*.10,cx+w*.12,cy-h*.02,fill=glow,outline="",stipple="gray75")
-        elif effect in LYRICS_EXTENDED_THEME_SET:
-            self._lyrics_preview_particles = draw_extended_lyrics_theme(
-                fx, effect, mode, w, h, phase, getattr(self, "_lyrics_preview_particles", None))
-        elif effect in MOTION_THEME_SET:
-            draw_motion_theme(self, cv, effect, w, h, phase, style, "_lyrics_preview_motion_photo")
-        idx=self.selected_lyric_index() if hasattr(self,"lyrics_selected_index") else None
-        song=self.lyrics_songs[idx] if idx is not None else None
-        pages=[x.strip() for x in re.split(r"\n\s*\n",song.get("lyrics","").strip()) if x.strip()] if song else []
-        page=pages[min(self.lyrics_page,max(0,len(pages)-1))] if pages else ("Select a song or add a new song" if not song else "")
-        if not (media_drawn and live):      # a borrowed display picture is already darkened
-            cv.create_rectangle(w*.06,h*.18,w*.94,h*.86,fill="#000000",stipple="gray25",outline="")
-        preview_size=max(20,int(min(w,h)*.075))
-        now = time.monotonic()
-        preview_page = getattr(self, "_lyrics_preview_anim_page", None)
-        if preview_page != self.lyrics_page:
-            self._lyrics_preview_anim_page = self.lyrics_page
-            preview_in = style.get("lyrics_in_effect", "Fade In")
-            preview_out = style.get("lyrics_out_effect", "Fade Out")
-            if style.get("auto_transition", False):
-                preview_in = random.choice(LYRICS_ENTRANCE_EFFECTS)
-                preview_out = random.choice(LYRICS_EXIT_EFFECTS)
-            self._lyrics_preview_anim = {"started": now, "old": getattr(self, "_lyrics_preview_anim_text", ""),
-                                         "new": page, "in_effect": preview_in, "out_effect": preview_out}
-            self._lyrics_preview_anim_text = page
-        anim = getattr(self, "_lyrics_preview_anim", None)
-        in_name = anim.get("in_effect", style.get("lyrics_in_effect", "Fade In")) if anim else style.get("lyrics_in_effect", "Fade In")
-        out_name = anim.get("out_effect", style.get("lyrics_out_effect", "Fade Out")) if anim else style.get("lyrics_out_effect", "Fade Out")
-        duration = max(80, int(style.get("lyrics_in_duration", 650)))
-        out_duration = max(80, int(style.get("lyrics_out_duration", 350)))
-        elapsed = (now - anim["started"]) * 1000 if anim else duration
-        showing = page
-        progress = min(1.0, max(0.0, elapsed / duration))
-        effect_name = in_name
-        if anim and anim.get("old") and elapsed < out_duration:
-            showing = anim["old"]
-            progress = min(1.0, max(0.0, elapsed / out_duration))
-            effect_name = out_name
-        elif anim:
-            progress = min(1.0, max(0.0, (elapsed if not anim.get("old") else elapsed-out_duration) / duration))
-        x, y, size_now = w/2, h*.53, preview_size
-        direction = style.get("lyrics_direction", "Left")
-        if effect_name in ("Typewriter", "Wipe In", "Wipe Out"):
-            showing = showing[:max(0, int(len(showing)*progress))]
-        if effect_name in ("Fly In", "Fly Out", "Slide In", "Slide Out") and direction != "None":
-            distance = (1-progress) if "In" in effect_name else progress
-            if direction in ("Left", "Right"):
-                x += (-1 if direction == "Left" else 1) * w*.7*distance
-            else:
-                y += (-1 if direction == "Top" else 1) * h*.45*distance
-        if effect_name in ("Zoom In", "Zoom Out", "Shrink Out"):
-            size_now = max(1, int(preview_size * (progress if "In" in effect_name else 1-progress)))
-        if effect_name in ("Rise In", "Float In", "Drop In", "Fall Out") and direction != "None":
-            y += h*.25*(1-progress) * (-1 if direction == "Bottom" else 1)
-        if effect_name in ("Fade In", "Fade Out", "Dissolve", "Glow In"):
-            try:
-                target = tuple(int(style.get("text_color", "#ffffff")[i:i+2],16) for i in (1,3,5))
-                back = tuple(int(bg[i:i+2],16) for i in (1,3,5))
-                factor = progress if "In" in effect_name else 1-progress
-                color = "#{:02x}{:02x}{:02x}".format(*[int(back[j]*(1-factor)+target[j]*factor) for j in range(3)])
-            except Exception:
-                color = style.get("text_color", "#ffffff")
-        else:
-            color = style.get("text_color", "#ffffff")
-        preview_font=(style.get("font","Segoe UI"),max(1,size_now),"bold")
-        cv.create_text(x+1,y+1,text=showing,fill="#101522",font=preview_font,width=int(w*.84),justify="center")
-        cv.create_text(x,y,text=showing,fill=color,font=preview_font,width=int(w*.84),justify="center")
 
-    def animate_lyrics_manager_preview(self):
-        if not self.lyrics_manager or not self.lyrics_manager.winfo_exists(): return
-        style=self.style_for(self.selected_song())
-        speed=max(0.1,min(3.0,float(style.get("motion_speed",100))/100.0))
-        began = time.time()
-        step = min(0.2, began - getattr(self, "_preview_tick", began - 0.08))
-        self._preview_tick = began
-        self._lyrics_preview_phase=getattr(self,"_lyrics_preview_phase",0.0)+.06*speed*step/0.08
-        self.draw_lyrics_manager_preview()
-        anim = getattr(self, "_lyrics_preview_anim", None)
-        length = int(style.get("lyrics_in_duration", 650)) + int(style.get("lyrics_out_duration", 350))
-        smooth = style.get("bg_media") or (anim and (time.monotonic() - anim["started"]) * 1000 < length)
-        live = any(d.mode == "lyrics" for d in self.windows.values())
-        goal = 50 if live else 33          # the audience display comes first
-        wait = max(10, goal - int((time.time() - began) * 1000)) if smooth else 80
-        self._lyrics_preview_job=self.lyrics_manager.after(wait,self.animate_lyrics_manager_preview)
 
-    def refresh_lyrics_list(self):
-        if not hasattr(self, "lyrics_list_frame") or not self.lyrics_list_frame.winfo_exists():
+
+
+
+
+
+
+
+
+
+
+    # ---------- Lyrics window layout ----------
+    LYRICS_LAYOUTS = (("classic", "Songs left, preview right"),
+                      ("songs_right", "Preview left, songs right"),
+                      ("stacked", "Preview on top, songs and slides below"))
+
+
+
+
+
+    # ---------- stage display (for the singer) ----------
+    def stage_key(self, kind):
+        """Lyrics and Bible each remember their own stage monitor."""
+        return "bible_stage_monitor" if kind == "scripture" else "stage_monitor"
+
+    def stage_on(self, idx):
+        return next((s for s in self.stages.values() if s.mon.idx == idx), None)
+
+    def fill_stage_picker(self, pick=None, kind="lyrics"):
+        pick = pick or self.stage_pick      # the Lyrics window's list unless another window gives its own
+        mons = self.mons
+        pick["values"] = [f"{m.idx}: {self.display_name(m)} ({m.w}x{m.h}){'  TEST' if m.virtual else ''}"
+                          for m in mons]
+        saved = self.settings.get(self.stage_key(kind))
+        pick.set(next((v for v, m in zip(pick["values"], mons) if m.idx == saved), "Choose a monitor"))
+
+    def choose_stage_monitor(self, pick=None, parent=None, kind="lyrics"):
+        idx = int((pick or self.stage_pick).get().split(":")[0])
+        stage = self.stages.get(kind)
+        self.settings.set(self.stage_key(kind), idx)
+        error = self.settings.save()
+        if error:
+            messagebox.showwarning("Stage display", f"The choice could not be saved:\n{error}",
+                                   parent=parent or self.lyrics_manager)
+        if stage is not None and stage.mon.idx != idx:       # move it to the new monitor
+            self.stop_stage(kind)
+            self.start_stage(parent, kind)
+
+    def start_stage(self, parent=None, kind="lyrics"):
+        idx = self.settings.get(self.stage_key(kind))
+        mon = next((m for m in self.mons if m.idx == idx), None)
+        here = parent or (self.lyrics_manager if self.lyrics_manager is not None else self.root)
+        x, y = here.winfo_rootx() + here.winfo_width() // 2, here.winfo_rooty() + here.winfo_height() // 2
+        problem = None
+        if mon is None:
+            problem = "Choose a connected monitor for the stage screen first."
+        elif mon.contains(x, y) or (self.controller_monitor() and self.controller_monitor().idx == idx):
+            problem = "The control window is on that monitor. Pick another one."
+        elif idx in self.windows or (self.ppt_ctl is not None and self.ppt_mon is not None
+                                     and self.ppt_mon.idx == idx):
+            problem = "That monitor is showing an output. Close it first, or pick another monitor."
+        if problem:
+            messagebox.showinfo("Stage display", problem, parent=here)
             return
-        q = self.lyrics_search_var.get().strip().casefold()
-        self.lyrics_filtered = []
-        for i, song in enumerate(self.lyrics_songs):
-            if q and q not in " ".join(song.get(k, "") for k in ("title", "lyrics", "folder")).casefold():
-                continue
-            self.lyrics_filtered.append(i)
+        self.stop_stage(kind)
+        other = self.stage_on(idx)          # one monitor holds one stage screen: Start here takes it over
+        if other is not None:
+            self.stop_stage(other.kind)
+        self.stages[kind] = stage_display.StageDisplay(self, mon, UI_FONT, lambda: self.stop_stage(kind), kind)
+        self.sync_stage_buttons()
 
-        if self.lyrics_selected_index not in self.lyrics_filtered:
-            self.lyrics_selected_index = next(
-                (i for i in self.lyrics_filtered if q or not self.lyrics_songs[i].get("folder")
-                 or self.lyrics_songs[i]["folder"] in self.lyrics_open_folders), None)
-        # Songs remain collapsed on initial display. None is also preserved
-        # during search/refresh unless the user explicitly expands a song.
-        if self.lyrics_expanded_index is not None and self.lyrics_expanded_index not in self.lyrics_filtered:
-            self.lyrics_expanded_index = None
+    def stop_stage(self, kind=None):
+        """Stops the Lyrics or the Bible stage screen; with no kind, both."""
+        for key in [kind] if kind else list(self.stages):
+            stage = self.stages.pop(key, None)
+            if stage is not None:
+                stage.close()
+        self.sync_stage_buttons()
 
-        for child in self.lyrics_list_frame.winfo_children():
-            child.destroy()
-
-        if not self.lyrics_filtered and (q or not self.lyrics_folders):
-            tk.Label(self.lyrics_list_frame, text="No saved songs found", bg=INPUT,
-                     fg=MUTED, font=(UI_FONT, 10), pady=18).pack(fill="x")
-        # folders first, then songs that are in no folder; a search opens every folder with a match
-        rows = []
-        for name in self.lyrics_folders:
-            inside = [i for i in self.lyrics_filtered if self.lyrics_songs[i].get("folder") == name]
-            if q and not inside:
-                continue
-            is_open = bool(q) or name in self.lyrics_open_folders
-            rows.append((name, len(inside), is_open))
-            if is_open:
-                rows.extend(inside)
-        loose = [i for i in self.lyrics_filtered if not self.lyrics_songs[i].get("folder")]
-        if loose and self.lyrics_folders:
-            rows.append(None)
-        rows.extend(loose)
-        for index in rows:
-            if index is None:
-                tk.Label(self.lyrics_list_frame, text="Not in a folder", bg=INPUT, fg=MUTED,
-                         font=(UI_FONT, 9), anchor="w", padx=7).pack(fill="x", pady=(8, 0))
-                continue
-            if isinstance(index, tuple):
-                self.add_folder_row(*index, bool(q))
-                continue
-            song = self.lyrics_songs[index]
-            indent = (14, 0) if song.get("folder") else 0
-            expanded = index == self.lyrics_expanded_index
-            selected = index == self.lyrics_selected_index
-            bar_bg = ACCENT if selected else BTN
-            bar_fg = ON_ACCENT if selected else FG
-            bar = tk.Frame(self.lyrics_list_frame, bg=bar_bg, cursor="hand2")
-            bar.pack(fill="x", pady=(2, 0), padx=indent)
-            title = tk.Label(bar, text=song.get("title", "Untitled song"), bg=bar_bg,
-                             fg=bar_fg, font=(UI_FONT, 10, "bold"), anchor="w", padx=7, pady=5)
-            title.pack(side="left", fill="x", expand=True)
-            arrow = tk.Label(bar, text="▼" if expanded else "▶", bg=bar_bg, fg=bar_fg,
-                             font=(UI_FONT, 9, "bold"), padx=8)
-            arrow.pack(side="right")
-            for widget in (bar, title, arrow):
-                widget.bind("<Button-1>", lambda e, idx=index: (self.toggle_lyric_song(idx), "break")[1])
-                widget.bind("<Double-Button-1>", lambda e, idx=index: (self.present_lyric_song(idx), "break")[1])
-
-            if expanded:
-                section_host = tk.Frame(self.lyrics_list_frame, bg=PANEL, padx=7, pady=6)
-                section_host.pack(fill="x", pady=(0, 5), padx=indent)
-                sections = [part.strip() for part in re.split(r"\n\s*\n", song.get("lyrics", "").strip()) if part.strip()]
-                if not sections:
-                    tk.Label(section_host, text="No lyric sections", bg=PANEL, fg=MUTED,
-                             font=(UI_FONT, 9), pady=8).pack(fill="x")
-                for page_no, section in enumerate(sections):
-                    card = tk.Frame(section_host, bg=ROW, highlightthickness=1,
-                                    highlightbackground="#a92727", cursor="hand2")
-                    card.pack(fill="x", pady=4)
-                    card_bg = ROW_CUR if (selected and page_no == self.lyrics_page) else ROW
-                    card.configure(bg=card_bg)
-                    card_label = tk.Label(card, text=section, bg=card_bg, fg=FG,
-                                          font=(UI_FONT, 9), justify="left", anchor="w",
-                                          wraplength=max(180, self.lyrics_list_canvas.winfo_width() - 65),
-                                          padx=9, pady=9)
-                    card_label.pack(fill="x")
-                    for widget in (card, card_label):
-                        widget.bind("<Button-1>", lambda e, idx=index, page=page_no:
-                                    self.select_lyric_section(idx, page))
-
-        self.lyrics_list_canvas.update_idletasks()
-        self.lyrics_list_canvas.configure(scrollregion=self.lyrics_list_canvas.bbox("all"))
-        self.preview_selected_lyrics()
-
-    def toggle_lyric_song(self, index):
-        self.lyrics_selected_index = index
-        self.lyrics_expanded_index = None if self.lyrics_expanded_index == index else index
-        self.lyrics_page = 0
-        self.refresh_lyrics_list()
-        self.draw_lyrics_manager_preview()
-
-    def select_lyric_section(self, index, page):
-        """Select a lyric card, preview it, and immediately update the target display."""
-        self.lyrics_selected_index = index
-        self.lyrics_expanded_index = index
-        self.lyrics_page = page
-        self.refresh_lyrics_list()
-        self.lyrics_page = page
-        self.draw_lyrics_manager_preview()
-        self.send_lyric_section_to_display(index, page)
-
-    def send_lyric_section_to_display(self, index, page):
-        if index < 0 or index >= len(self.lyrics_songs):
-            return
-        song = self.lyrics_songs[index]
-        pages = [x.strip() for x in re.split(r"\n\s*\n", song.get("lyrics", "").strip()) if x.strip()]
-        if not pages:
-            pages = [song.get("lyrics", "").strip()]
-        if not pages:
-            return
-        page = max(0, min(page, len(pages) - 1))
-        target = self.lyrics_target
-        display = self.windows.get(target.idx) if target is not None else None
-        if display is not None and display.mode == "lyrics":
-            display.arg.update(title=song.get("title", "Song"), pages=pages,
-                               song=song, style=self.style_for(song))
-            display.lyrics_page = page
-            display.draw_lyrics()
-            self.lyrics_page = page
-            return
-        # If no lyrics window is active on the chosen monitor, launch it there.
-        if target is not None:
-            here = self.controller_monitor()
-            if not here or here.idx != target.idx:
-                self.show(target, "lyrics", {"title": song.get("title", "Song"),
-                           "pages": pages, "song": song, "style": self.style_for(song)})
-                display = self.windows.get(target.idx)
-                if display is not None and display.mode == "lyrics":
-                    display.lyrics_page = page
-                    display.draw_lyrics()
-            self.lyrics_page = page
-
-    def present_lyric_song(self, index):
-        self.lyrics_selected_index = index
-        self.lyrics_expanded_index = index
-        self.refresh_lyrics_list()
-        self.present_selected_lyrics()
-
-    def selected_lyric_index(self):
-        return self.lyrics_selected_index if self.lyrics_selected_index in getattr(self, "lyrics_filtered", []) else None
-
-    def preview_selected_lyrics(self):
-        self.lyrics_page = 0
-        self.draw_lyrics_manager_preview()
-
-    def edit_lyric_dialog(self, song=None):
-        win = tk.Toplevel(self.lyrics_manager)
-        win.title("Edit Song" if song else "New Song")
-        win.configure(bg=BG)
-        win.transient(self.lyrics_manager)
-        # Fit within the available screen so the action bar is always visible.
-        win.update_idletasks()
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        ww, wh = min(900, max(620, sw - 100)), min(720, max(480, sh - 100))
-        x, y = max(0, (sw - ww) // 2), max(0, (sh - wh) // 2)
-        win.geometry(f"{ww}x{wh}+{x}+{y}")
-        win.minsize(min(600, ww), min(440, wh))
-        win.grid_rowconfigure(3, weight=0)
-        win.grid_columnconfigure(0, weight=1)
-
-        tk.Label(win, text="Song title", bg=BG, fg=FG,
-                 font=(UI_FONT, 10, "bold")).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
-        picker = tk.Frame(win, bg=BG)
-        picker.grid(row=0, column=0, sticky="e", padx=14, pady=(8, 0))
-        no_folder = "(No folder)"
-        current = song.get("folder", "") if song else self.lyrics_current_folder
-        folder_var = tk.StringVar(value=current or no_folder)
-        tk.Label(picker, text="Folder", bg=BG, fg=FG, font=(UI_FONT, 10, "bold")).pack(side="left", padx=(0, 6))
-        ttk.Combobox(picker, textvariable=folder_var, state="readonly", width=34,
-                     values=[no_folder] + self.lyrics_folders).pack(side="left")
-        title = tk.Entry(win, bg=INPUT, fg=FG, insertbackground=FG,
-                         relief="flat", font=(UI_FONT, 12))
-        title.grid(row=1, column=0, sticky="ew", padx=14)
-        if song:
-            title.insert(0, song.get("title", ""))
-
-        tk.Label(win, text="Lyrics", bg=BG, fg=FG,
-                 font=(UI_FONT, 10, "bold")).grid(row=2, column=0, sticky="w", padx=14, pady=(10, 4))
-
-        # Formatting toolbar stays above the editor and remains available while scrolling.
-        toolbar = tk.Frame(win, bg=CARD)
-        toolbar.grid(row=3, column=0, sticky="new", padx=14, pady=(0, 5))
-        editor_row = 4
-        win.grid_rowconfigure(editor_row, weight=1)
-        text_frame = tk.Frame(win, bg=BG)
-        text_frame.grid(row=editor_row, column=0, sticky="nsew", padx=14, pady=(0, 8))
-        text_frame.grid_rowconfigure(0, weight=1)
-        text_frame.grid_columnconfigure(0, weight=1)
-
-        txt = tk.Text(text_frame, bg=INPUT, fg=FG, insertbackground=FG,
-                      relief="flat", font=(UI_FONT, 12), wrap="word", undo=True)
-        yscroll = tk.Scrollbar(text_frame, orient="vertical", command=txt.yview)
-        txt.configure(yscrollcommand=yscroll.set)
-        txt.grid(row=0, column=0, sticky="nsew")
-        yscroll.grid(row=0, column=1, sticky="ns")
-        if song:
-            txt.insert("1.0", song.get("lyrics", ""))
-
-        def transform_text(transform):
+    def sync_stage_buttons(self):
+        rows = [("lyrics", getattr(self, "stage_start", None), getattr(self, "stage_stop", None))]
+        rows += [("scripture", start, stop) for start, stop in getattr(self, "scripture_stage_rows", [])]
+        for kind, start, stop in rows:
             try:
-                first = txt.index("sel.first")
-                last = txt.index("sel.last")
-                selected = txt.get(first, last)
-                txt.delete(first, last)
-                txt.insert(first, transform(selected))
-                txt.tag_add("sel", first, f"{first}+{len(transform(selected))}c")
-            except tk.TclError:
-                content = txt.get("1.0", "end-1c")
-                cursor = txt.index("insert")
-                txt.delete("1.0", "end")
-                txt.insert("1.0", transform(content))
-                txt.mark_set("insert", cursor)
-            txt.focus_set()
-
-        def uppercase():
-            transform_text(str.upper)
-
-        def lowercase():
-            transform_text(str.lower)
-
-        def auto_separate():
-            raw = txt.get("1.0", "end-1c").replace("\r\n", "\n").replace("\r", "\n")
-            section_re = re.compile(
-                r"^\s*(?:\[?\s*(?:verse\s*\d*|chorus|pre[- ]?chorus|bridge|"
-                r"intro|outro|tag|refrain|interlude)\s*\]?\s*:?)\s*$",
-                re.IGNORECASE
-            )
-            # Preserve verse/chorus labels and existing blank-line breaks.
-            # Split long blocks into two-line display sections for readability.
-            sections, current = [], []
-
-            def flush_section():
-                nonlocal current
-                cleaned = [re.sub(r"[ \t]+", " ", line).strip() for line in current if line.strip()]
-                if cleaned:
-                    sections.append(cleaned)
-                current = []
-
-            for raw_line in raw.split("\n"):
-                line = raw_line.strip()
-                if not line:
-                    flush_section()
-                else:
-                    current.append(line)
-            flush_section()
-
-            slides = []
-            for section in sections:
-                heading = section[0] if section_re.match(section[0]) else ""
-                lyrics_lines = section[1:] if heading else section
-                if not lyrics_lines:
-                    slides.append(heading)
-                    continue
-                for offset in range(0, len(lyrics_lines), 2):
-                    block = lyrics_lines[offset:offset + 2]
-                    if heading and offset == 0:
-                        block.insert(0, heading)
-                    slides.append("\n".join(block))
-
-            if not slides:
-                messagebox.showinfo("Auto Separate", "Enter some lyrics first.", parent=win)
-                return
-            result = "\n\n".join(slides)
-            txt.delete("1.0", "end")
-            txt.insert("1.0", result)
-            txt.tag_remove("sel", "1.0", "end")
-            txt.mark_set("insert", "end-1c")
-            txt.see("1.0")
-            txt.edit_modified(False)
-            txt.focus_set()
-            messagebox.showinfo(
-                "Auto Separate",
-                f"Done! Created {len(slides)} lyric slides (2 lines per slide).\\n"
-                "You can add or remove blank lines manually to adjust slide breaks.",
-                parent=win
-            )
-
-        def all_spaces():
-            """Turn every non-empty lyric line into its own display slide/section."""
-            raw = txt.get("1.0", "end-1c").replace("\r\n", "\n").replace("\r", "\n")
-            lines = [line.strip() for line in raw.split("\n") if line.strip()]
-            if not lines:
-                messagebox.showinfo("All Spaces", "Enter some lyrics first.", parent=win)
-                return
-            result = "\n\n".join(lines)
-            txt.delete("1.0", "end")
-            txt.insert("1.0", result)
-            txt.tag_remove("sel", "1.0", "end")
-            txt.mark_set("insert", "end-1c")
-            txt.see("1.0")
-            txt.edit_modified(False)
-            txt.focus_set()
-            messagebox.showinfo(
-                "All Spaces",
-                f"Done! Separated {len(lines)} lines into individual lyric sections.",
-                parent=win
-            )
-
-        def clean_formatting():
-            raw = txt.get("1.0", "end-1c").replace("\r\n", "\n").replace("\r", "\n")
-            # Normalize spaces and collapse 3+ newlines to one blank line.
-            raw = "\n".join(re.sub(r"[ \t]+", " ", line).strip() for line in raw.split("\n"))
-            cleaned = re.sub(r"\n{3,}", "\n\n", raw).strip()
-            txt.delete("1.0", "end")
-            txt.insert("1.0", cleaned)
-            txt.tag_remove("sel", "1.0", "end")
-            txt.mark_set("insert", "end-1c")
-            txt.focus_set()
-            slide_count = len([block for block in re.split(r"\n\s*\n", cleaned) if block.strip()])
-            messagebox.showinfo(
-                "Clean Spacing",
-                f"Spacing cleaned. Found {slide_count} slide block(s).\\n"
-                "Blank lines are preserved as slide breaks.",
-                parent=win
-            )
-
-        # Text conversion and verse-spacing controls remain visible above the editor.
-        self.btn(toolbar, "Uppercase Converter", uppercase, small=True).pack(side="left", padx=4, pady=5)
-        self.btn(toolbar, "Lowercase Converter", lowercase, small=True).pack(side="left", padx=4, pady=5)
-        self.btn(toolbar, "Auto Space Verse", auto_separate, small=True, primary=True).pack(side="left", padx=4, pady=5)
-        self.btn(toolbar, "All Spaces", all_spaces, small=True).pack(side="left", padx=4, pady=5)
-
-        # A dedicated bottom action bar is outside the expanding editor.
-        footer = tk.Frame(win, bg=CARD)
-        footer.grid(row=5, column=0, sticky="ew")
-        footer.grid_columnconfigure(0, weight=1)
-
-        def save():
-            name = title.get().strip()
-            lyrics = txt.get("1.0", "end-1c").strip()
-            if not name or not lyrics:
-                messagebox.showwarning("Saved Lyrics", "Enter a song title and lyrics.", parent=win)
-                return
-            record = {"title": name, "lyrics": lyrics}
-            if song is not None and song.get("bg"):
-                record["bg"] = song["bg"]
-            folder = folder_var.get()
-            if folder != no_folder:
-                record["folder"] = folder
-            previous = list(self.lyrics_songs)
-            if song is None or song not in self.lyrics_songs:
-                self.lyrics_songs.append(record)
-            else:
-                idx = self.lyrics_songs.index(song)
-                self.lyrics_songs[idx] = record
-            if self.save_lyrics():
-                if "folder" in record:
-                    self.lyrics_open_folders.add(record["folder"])   # show where the song went
-                    self.save_folders()
-                self.lyrics_selected_index = self.lyrics_songs.index(record)
-                self.refresh_lyrics_list()
-                win.destroy()
-            else:
-                self.lyrics_songs = previous
-
-        self.btn(footer, "Cancel", win.destroy).pack(side="right", padx=(4, 14), pady=9)
-        self.btn(footer, "Save Song", save, primary=True).pack(side="right", padx=4, pady=9)
-        win.bind("<Control-Return>", lambda e: save())
-        win.bind("<Escape>", lambda e: win.destroy())
-        win.grab_set()
-        title.focus_set()
-
-    def new_lyric(self): self.edit_lyric_dialog()
-    def edit_lyric(self):
-        i=self.selected_lyric_index()
-        if i is not None: self.edit_lyric_dialog(self.lyrics_songs[i])
-    def delete_lyric(self):
-        i=self.selected_lyric_index()
-        if i is not None and messagebox.askyesno("Delete song",f"Delete '{self.lyrics_songs[i].get('title')}'?",parent=self.lyrics_manager):
-            self.lyrics_songs.pop(i); self.save_lyrics(); self.refresh_lyrics_list()
-
-    def lyrics_background_settings(self):
-        song = self.selected_song()
-        self._default_bg = {k: self.lyrics_style.get(k, "" if k in ("image", "bg_media") else 100)
-                            for k in SONG_BG_KEYS}
-        self._editing_song = song
-        opened_style = json.loads(json.dumps(self.lyrics_style))     # for Cancel
-        saved = [False]
-        if song:
-            self.lyrics_style.update(song.get("bg") or {})
-        win = tk.Toplevel(self.lyrics_manager)
-        win.title(f"Background for: {song.get('title', 'Song')}" if song else "Default Background & Effects")
-        win.update_idletasks()
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        ww, wh = min(620, max(390, sw - 80)), min(760, max(360, sh - 100))
-        win.geometry(f"{ww}x{wh}+{max(0,(sw-ww)//2)}+{max(0,(sh-wh)//2)}")
-        win.minsize(min(390, ww), min(360, wh))
-        win.configure(bg=BG)
-        win.transient(self.lyrics_manager)
-        win.grab_set()
-
-        # Keep the action buttons visible while allowing the settings to scroll.
-        body = tk.Frame(win, bg=BG)
-        body.pack(fill="both", expand=True)
-        canvas = tk.Canvas(body, bg=BG, highlightthickness=0, borderwidth=0)
-        scrollbar = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-        content = tk.Frame(canvas, bg=BG)
-        content_window = canvas.create_window((0, 0), window=content, anchor="nw")
-
-        def update_scroll_region(_event=None):
-            canvas.configure(scrollregion=canvas.bbox("all"))
-
-        def fit_content(event):
-            canvas.itemconfigure(content_window, width=event.width)
-
-        content.bind("<Configure>", update_scroll_region)
-        canvas.bind("<Configure>", fit_content)
-
-        # Use the app's own per-window wheel handling. The old bind_all/unbind_all here replaced
-        # and then removed the main window's mouse-wheel scrolling after the dialog was opened.
-        def dialog_wheel(steps):
-            if content.winfo_reqheight() > canvas.winfo_height():
-                canvas.yview_scroll(steps, "units")
-
-        self.wheel_targets[str(win)] = dialog_wheel
-
-        def forget_dialog_wheel(event):
-            if event.widget is win:
-                self.wheel_targets.pop(str(win), None)
-                if self._default_bg is not None:      # closed: put the shared default back
-                    if not saved[0]:                  # drop every change that was only previewed
-                        self.lyrics_style.clear()
-                        self.lyrics_style.update(opened_style)
-                    self.lyrics_style.update(self._default_bg)
-                    self._default_bg = self._editing_song = None
-                    self.refresh_lyrics_display()
-                    self.draw_lyrics_manager_preview()
-
-        win.bind("<Destroy>", forget_dialog_wheel)
-
-        def field(label, var, values=None):
-            tk.Label(content, text=label, bg=BG, fg=FG).pack(anchor="w", padx=16, pady=(10, 2))
-            if values is not None:
-                widget = ttk.Combobox(content, textvariable=var, values=values, state="readonly")
-                widget.pack(fill="x", padx=16)
-                return widget
-            widget = tk.Entry(content, textvariable=var, bg=INPUT, fg=FG,
-                              insertbackground=FG, relief="flat")
-            widget.pack(fill="x", padx=16)
-            return widget
-
-        mode = tk.StringVar(value=self.lyrics_style.get("mode", "Praise"))
-        bg = tk.StringVar(value=self.lyrics_style["background"])
-        effect = tk.StringVar(value=self.lyrics_style["effect"])
-        fg = tk.StringVar(value=self.lyrics_style["text_color"])
-        titlec = tk.StringVar(value=self.lyrics_style["title_color"])
-        size = tk.StringVar(value=str(self.lyrics_style["font_size"]))
-        font = tk.StringVar(value=self.lyrics_style.get("font", "Segoe UI"))
-        img = tk.StringVar(value=self.lyrics_style.get("image", ""))
-
-        def current_mode_name():
-            return "Praise" if mode.get().startswith("Praise") else "Worship"
-
-        field("Presentation style", mode, ["Praise – energetic", "Worship – atmospheric"])
-        field("Background color (hex, e.g. #081326)", bg)
-        # Only effects that belong to the chosen presentation style are offered.
-        if effect.get() not in effects_for_mode(current_mode_name()):
-            effect.set(DEFAULT_EFFECT_BY_MODE[current_mode_name()])
-        effect_search = tk.StringVar()
-        search_entry = field("Search effects (type part of a name, e.g. fire, gold, ocean)", effect_search)
-        match_label = tk.Label(content, text="", bg=BG, fg=MUTED, anchor="w", font=(UI_FONT, 8))
-        match_label.pack(fill="x", padx=16)
-        effect_combo = field("Moving background effect", effect, effects_for_mode(current_mode_name()))
-
-        # Optional: use a video or animated GIF/WebP from this computer as the moving background.
-        bgmedia = tk.StringVar(value=self.lyrics_style.get("bg_media", ""))
-        media_row = tk.Frame(content, bg=BG)
-        media_row.pack(fill="x", padx=16, pady=(8, 0))
-        tk.Label(media_row, text="Or use your own file (video / GIF)", bg=BG, fg=FG).pack(side="left")
-        media_name = tk.Label(media_row, bg=BG, fg=MUTED, anchor="e")
-        media_name.pack(side="left", fill="x", expand=True, padx=6)
-
-        def show_media_name(*_args):
-            path = bgmedia.get()
-            media_name.configure(text=os.path.basename(path) if path else "none chosen")
-            media_hint.configure(text=("Your file replaces the effect selected above."
-                                       if path else "Pick a file to use instead of the built-in effect."))
-
-        def browse_media():
-            start = os.path.dirname(bgmedia.get()) if bgmedia.get() else ""
-            path = filedialog.askopenfilename(
-                parent=win, title="Choose a moving background", initialdir=start or None,
-                filetypes=[("Videos and animations",
-                            "*.mp4 *.m4v *.mov *.wmv *.avi *.mpg *.mpeg *.mkv *.webm *.gif *.webp"),
-                           ("All files", "*.*")])
-            if path:
-                bgmedia.set(path)
-
-        self.btn(media_row, "Clear", lambda: bgmedia.set(""), small=True).pack(side="right", padx=(4, 0))
-        self.btn(media_row, "Browse…", browse_media, small=True).pack(side="right")
-        media_hint = tk.Label(content, text="", bg=BG, fg=MUTED, anchor="w", font=(UI_FONT, 8))
-        media_hint.pack(fill="x", padx=16)
-        bgmedia.trace_add("write", show_media_name)
-        show_media_name()
-
-        def refresh_effect_list(*_args):
-            query = effect_search.get().strip().lower()
-            names = effects_for_mode(current_mode_name())
-            shown = [n for n in names if query in n.lower()] if query else names
-            effect_combo.configure(values=shown)
-            if query:
-                match_label.configure(text=(f"{len(shown)} match(es) – press Enter to pick the first, "
-                                            f"or open the list below" if shown else "No matching effect"))
-            else:
-                match_label.configure(text=f"{len(names)} {current_mode_name()} effects")
-            return shown
-
-        def pick_first_match(_event=None):
-            shown = refresh_effect_list()
-            if shown:
-                bgmedia.set("")          # choosing a built-in effect replaces the browsed file
-                effect.set(shown[0])
-                load_bg_profile(shown[0])
-            return "break"
-
-        def on_mode_change(*_args):
-            refresh_effect_list()
-            names = effects_for_mode(current_mode_name())
-            if effect.get() not in names:
-                new_effect = DEFAULT_EFFECT_BY_MODE[current_mode_name()]
-                effect.set(new_effect)
-                load_bg_profile(new_effect)
-
-        search_entry.bind("<Return>", pick_first_match)
-        effect_search.trace_add("write", refresh_effect_list)
-        mode.trace_add("write", on_mode_change)
-        refresh_effect_list()
-        field("Lyrics text color", fg)
-        field("Song title color", titlec)
-        field("Font size", size)
-
-        # Offer the installed Windows font families, like the font picker in Word.
-        try:
-            font_families = sorted(
-                {name for name in tkfont.families(self.root) if name and not name.startswith("@")},
-                key=str.casefold,
-            )
-        except Exception:
-            font_families = ["Arial", "Calibri", "Cambria", "Georgia", "Segoe UI", "Times New Roman", "Verdana"]
-        if font.get() and font.get() not in font_families:
-            font_families.insert(0, font.get())
-        font_combo = field("Font family", font, font_families)
-        font_combo.configure(height=18)
-
-        # Each selected background effect owns an independent adjustment profile.
-        adjustments = tk.LabelFrame(content, text="Background Visual Adjustments",
-                                    bg=BG, fg=FG, padx=10, pady=6)
-        adjustments.pack(fill="x", padx=16, pady=(12, 8))
-
-        adjustment_defaults = {
-            "brightness": 100, "contrast": 100, "saturation": 100,
-            "softness": 0, "effect_opacity": 100, "motion_speed": 100,
-        }
-        bg_profiles = self.lyrics_style.setdefault("background_effect_profiles", {})
-        initial_bg_effect = effect.get()
-        current_bg_effect = [initial_bg_effect]
-        def bg_profile(effect_name):
-            profile = bg_profiles.setdefault(effect_name, {})
-            legacy_values = {
-                k: self.lyrics_style.get(k, v) for k, v in adjustment_defaults.items()
-            } if effect_name == initial_bg_effect else adjustment_defaults
-            return {k: profile.get(k, legacy_values.get(k, v))
-                    for k, v in adjustment_defaults.items()}
-        adjustment_vars = {k: tk.DoubleVar(value=self.lyrics_style.get(k, adjustment_defaults[k]))
-                           for k in adjustment_defaults}
-        adjustment_specs = [
-            ("Brightness", "brightness", 0, 200, "100 = normal"),
-            ("Contrast", "contrast", 0, 200, "100 = normal"),
-            ("Saturation", "saturation", 0, 200, "100 = normal"),
-            ("Softness / Blur", "softness", 0, 100, "0 = sharp"),
-            ("Background opacity", "effect_opacity", 0, 100, "100 = full"),
-            ("Motion speed", "motion_speed", 25, 200, "100 = normal"),
-        ]
-        def save_bg_profile():
-            bg_profiles[current_bg_effect[0]] = {k: int(v.get()) for k, v in adjustment_vars.items()}
-        def load_bg_profile(effect_name):
-            save_bg_profile()
-            current_bg_effect[0] = effect_name
-            profile = bg_profile(effect_name)
-            for key, var in adjustment_vars.items():
-                var.set(profile[key])
-        def effect_chosen(_e=None):
-            bgmedia.set("")              # choosing a built-in effect replaces the browsed file
-            load_bg_profile(effect.get())
-        effect_combo.bind("<<ComboboxSelected>>", effect_chosen)
-        for label_text, key, low, high, hint in adjustment_specs:
-            line = tk.Frame(adjustments, bg=BG)
-            line.pack(fill="x", pady=2)
-            tk.Label(line, text=label_text, bg=BG, fg=FG, width=19, anchor="w").pack(side="left")
-            value_label = tk.Label(line, textvariable=adjustment_vars[key], bg=BG, fg=MUTED, width=5)
-            value_label.pack(side="right")
-            tk.Scale(line, variable=adjustment_vars[key], from_=low, to=high,
-                     orient="horizontal", showvalue=False, resolution=1, bg=BG, fg=FG,
-                     troughcolor=INPUT, highlightthickness=0, length=230).pack(
-                         side="right", fill="x", expand=True, padx=6)
-            tk.Label(adjustments, text=hint, bg=BG, fg=MUTED,
-                     font=(UI_FONT, 8)).pack(anchor="w", padx=(2, 0))
-        def reset_bg_defaults():
-            for key, value in adjustment_defaults.items():
-                adjustment_vars[key].set(value)
-            save_bg_profile()
-        self.btn(adjustments, "Default Settings", reset_bg_defaults, small=True).pack(
-            anchor="e", pady=(5, 0))
-
-        # Each entrance and exit effect stores its own timing and direction values.
-        lyric_anim = tk.LabelFrame(content, text="Lyrics Animation & Timing",
-                                   bg=BG, fg=FG, padx=10, pady=8)
-        lyric_anim.pack(fill="x", padx=16, pady=(8, 12))
-        in_effect_var = tk.StringVar(value=self.lyrics_style.get("lyrics_in_effect", "Fade In"))
-        out_effect_var = tk.StringVar(value=self.lyrics_style.get("lyrics_out_effect", "Fade Out"))
-        direction_var = tk.StringVar(value=self.lyrics_style.get("lyrics_direction", "Left"))
-        anim_defaults = {"lyrics_in_duration": 650, "lyrics_out_duration": 350,
-                         "lyrics_in_delay": 0, "lyrics_out_delay": 0}
-        anim_vars = {k: tk.IntVar(value=int(self.lyrics_style.get(k, v)))
-                     for k, v in anim_defaults.items()}
-        in_profiles = self.lyrics_style.setdefault("entrance_effect_profiles", {})
-        out_profiles = self.lyrics_style.setdefault("exit_effect_profiles", {})
-        active_in = [in_effect_var.get()]
-        active_out = [out_effect_var.get()]
-        def save_anim_profile(profiles, name, keys):
-            profiles[name] = {k: int(anim_vars[k].get()) for k in keys}
-            if name == active_in[0]:
-                profiles[name]["direction"] = direction_var.get()
-        def load_anim_profile(profiles, name, keys, active):
-            save_anim_profile(profiles, active[0], keys)
-            active[0] = name
-            p = profiles.get(name, {})
-            for key in keys:
-                anim_vars[key].set(int(p.get(key, anim_defaults[key])))
-            if "direction" in p:
-                direction_var.set(p["direction"])
-        in_keys = ("lyrics_in_duration", "lyrics_in_delay")
-        out_keys = ("lyrics_out_duration", "lyrics_out_delay")
-        anim_grid = tk.Frame(lyric_anim, bg=BG)
-        anim_grid.pack(fill="x")
-        anim_grid.columnconfigure(0, weight=1)
-        anim_grid.columnconfigure(1, weight=1)
-        def anim_choice(parent, label, variable, values, row, col, callback=None):
-            cell = tk.Frame(parent, bg=BG)
-            cell.grid(row=row, column=col, sticky="ew", padx=5, pady=5)
-            tk.Label(cell, text=label, bg=BG, fg=FG).pack(anchor="w")
-            combo = ttk.Combobox(cell, textvariable=variable, values=values, state="readonly")
-            combo.pack(fill="x", pady=(3, 0))
-            if callback:
-                combo.bind("<<ComboboxSelected>>", callback)
-            return combo
-        anim_choice(anim_grid, "Entrance (In) effect", in_effect_var,
-                    ["None"] + LYRICS_ENTRANCE_EFFECTS, 0, 0,
-                    lambda _e: load_anim_profile(in_profiles, in_effect_var.get(), in_keys, active_in))
-        anim_choice(anim_grid, "Exit (Out) effect", out_effect_var,
-                    ["None"] + LYRICS_EXIT_EFFECTS, 0, 1,
-                    lambda _e: load_anim_profile(out_profiles, out_effect_var.get(), out_keys, active_out))
-        anim_choice(anim_grid, "Movement direction", direction_var,
-                    ["None", "Left", "Right", "Top", "Bottom"], 1, 0)
-        timing_specs = [
-            ("Entrance duration (ms)", "lyrics_in_duration", 80, 10000),
-            ("Exit duration (ms)", "lyrics_out_duration", 80, 10000),
-            ("Delay before entrance (ms)", "lyrics_in_delay", 0, 10000),
-            ("Delay before exit (ms)", "lyrics_out_delay", 0, 10000),
-        ]
-        for idx, (label_text, key, low, high) in enumerate(timing_specs):
-            cell = tk.Frame(anim_grid, bg=BG)
-            cell.grid(row=2+idx//2, column=idx%2, sticky="ew", padx=5, pady=5)
-            tk.Label(cell, text=label_text, bg=BG, fg=FG).pack(anchor="w")
-            tk.Spinbox(cell, from_=low, to=high, increment=50, textvariable=anim_vars[key],
-                       bg=INPUT, fg=FG, insertbackground=FG, buttonbackground=CARD,
-                       relief="flat", width=10).pack(anchor="w", fill="x", pady=(3,0))
-        def reset_anim_defaults():
-            in_effect_var.set("Fade In")
-            out_effect_var.set("Fade Out")
-            active_in[0], active_out[0] = "Fade In", "Fade Out"
-            for key, value in anim_defaults.items():
-                anim_vars[key].set(value)
-            direction_var.set("Left")
-            if auto_transition_var.get():
-                toggle_auto_transition()
-            save_anim_profile(in_profiles, active_in[0], in_keys)
-            save_anim_profile(out_profiles, active_out[0], out_keys)
-        anim_footer = tk.Frame(lyric_anim, bg=BG)
-        anim_footer.pack(fill="x", pady=(5, 0))
-        auto_transition_var = tk.BooleanVar(value=bool(self.lyrics_style.get("auto_transition", False)))
-        def toggle_auto_transition():
-            enabled = not auto_transition_var.get()
-            auto_transition_var.set(enabled)
-            self.lyrics_style["auto_transition"] = enabled
-            auto_transition_btn.configure(text=("Auto Transition: ON" if enabled else "Auto Transition"),
-                                          bg=(ACCENT if enabled else BTN), fg=(ON_ACCENT if enabled else FG))
-            self.refresh_lyrics_display()
-            self.draw_lyrics_manager_preview()
-        auto_transition_btn = self.btn(anim_footer,
-            "Auto Transition: ON" if auto_transition_var.get() else "Auto Transition",
-            toggle_auto_transition, small=True, primary=auto_transition_var.get())
-        auto_transition_btn.pack(side="right", padx=(5, 0))
-        self.btn(anim_footer, "Default Settings", reset_anim_defaults, small=True).pack(side="right")
-
-        # Quick colour picker inspired by the uploaded colour-wheel reference.
-        color_tools = tk.LabelFrame(content, text="Color Palette & Suggestions",
-                                    bg=BG, fg=FG, padx=10, pady=8)
-        color_tools.pack(fill="x", padx=16, pady=(2, 8))
-        color_target = tk.StringVar(value="Lyrics text")
-        target_row = tk.Frame(color_tools, bg=BG)
-        target_row.pack(fill="x")
-        tk.Label(target_row, text="Apply palette to:", bg=BG, fg=FG).pack(side="left")
-        ttk.Combobox(target_row, textvariable=color_target,
-                     values=["Background", "Lyrics text", "Song title"],
-                     state="readonly", width=18).pack(side="left", padx=8)
-        palette_colors = [
-            "#FFFFFF", "#F5F5F5", "#DCE6F1", "#B8D8F0", "#6FA8DC", "#1C4587",
-            "#000000", "#333333", "#666666", "#999999", "#CCCCCC", "#E6E6E6",
-            "#FFF2CC", "#FFD966", "#F6B26B", "#E69138", "#CC0000", "#990000",
-            "#F4CCCC", "#EA9999", "#E06666", "#FF00FF", "#C27BA0", "#741B47",
-            "#D9D2E9", "#B4A7D6", "#8E7CC3", "#674EA7", "#351C75", "#20124D",
-            "#D9EAD3", "#B6D7A8", "#93C47D", "#6AA84F", "#38761D", "#274E13",
-            "#D0E0E3", "#A2C4C9", "#76A5AF", "#45818E", "#134F5C", "#0C343D",
-            "#CFE2F3", "#9FC5E8", "#6D9EEB", "#3C78D8", "#1155CC", "#073763",
-        ]
-        swatches = tk.Frame(color_tools, bg=BG)
-        swatches.pack(fill="x", pady=5)
-        def set_target_color(value):
-            if color_target.get() == "Background":
-                bg.set(value)
-            elif color_target.get() == "Song title":
-                titlec.set(value)
-            else:
-                fg.set(value)
-        for i, color_value in enumerate(palette_colors):
-            tk.Button(swatches, bg=color_value, activebackground=color_value,
-                      relief="flat", width=2, height=1, bd=1,
-                      command=lambda c=color_value: set_target_color(c)).grid(
-                          row=i//12, column=i%12, padx=2, pady=2, sticky="nsew")
-        def choose_custom_color():
-            from tkinter import colorchooser
-            current = bg.get() if color_target.get() == "Background" else (
-                titlec.get() if color_target.get() == "Song title" else fg.get())
-            chosen = colorchooser.askcolor(color=current, parent=win, title="Choose a custom color")
-            if chosen and chosen[1]:
-                set_target_color(chosen[1].upper())
-        self.btn(target_row, "Custom color…", choose_custom_color, small=True).pack(side="left", padx=8)
-
-        suggestion_label = tk.Label(color_tools, text="Choose a color to see complementary suggestions.",
-                                    bg=BG, fg=MUTED, anchor="w")
-        suggestion_label.pack(fill="x", pady=(3, 2))
-        suggestion_swatches = tk.Frame(color_tools, bg=BG)
-        suggestion_swatches.pack(fill="x")
-        def suggest_colors():
-            import colorsys
-            try:
-                chosen = bg.get().strip() if color_target.get() == "Background" else fg.get().strip()
-                if not re.fullmatch(r"#[0-9a-fA-F]{6}", chosen):
-                    return
-                r, g, b = [int(chosen[i:i+2], 16)/255 for i in (1,3,5)]
-                h, s, v = colorsys.rgb_to_hsv(r,g,b)
-                candidates = []
-                for offset, label in ((.5, "Complement"), (1/3, "Triad 1"), (2/3, "Triad 2"),
-                                      (.0833, "Analogous 1"), (.9167, "Analogous 2")):
-                    rr, gg, bb = colorsys.hsv_to_rgb((h+offset)%1, max(.35,s), max(.45,v))
-                    candidates.append((label, "#{:02X}{:02X}{:02X}".format(int(rr*255),int(gg*255),int(bb*255))))
-                for child in suggestion_swatches.winfo_children():
-                    child.destroy()
-                suggestion_label.configure(text=f"Suggestions based on {chosen}: click a swatch to apply it")
-                for label, value in candidates:
-                    cell=tk.Frame(suggestion_swatches,bg=BG)
-                    cell.pack(side="left", padx=3)
-                    tk.Button(cell,bg=value,activebackground=value,relief="flat",width=4,
-                              command=lambda c=value:set_target_color(c)).pack()
-                    tk.Label(cell,text=label,bg=BG,fg=MUTED,font=(UI_FONT,7)).pack()
-            except Exception:
-                pass
-        self.btn(color_tools, "Suggest complementary colors", suggest_colors, small=True).pack(
-            anchor="w", pady=(3, 0))
-
-        # Fast font-size presets plus editable numeric size.
-        size_row = tk.Frame(content, bg=BG)
-        size_row.pack(fill="x", padx=16, pady=(0, 8))
-        tk.Label(size_row, text="Font size presets:", bg=BG, fg=FG).pack(side="left")
-        ttk.Combobox(size_row, values=["24", "28", "32", "36", "40", "44", "48", "52",
-                                       "56", "60", "64", "72", "80", "96", "120"],
-                     textvariable=size, width=8).pack(side="left", padx=8)
-        row = tk.Frame(content, bg=BG)
-        row.pack(fill="x", padx=16, pady=12)
-        tk.Label(row, text="Custom background image", bg=BG, fg=FG).pack(side="left")
-        tk.Label(row, textvariable=img, bg=BG, fg=MUTED, width=24, anchor="e").pack(side="left", padx=4)
-
-        def choose():
-            path = filedialog.askopenfilename(
-                parent=win, title="Choose background image",
-                filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.gif")],
-            )
-            if path:
-                img.set(path)
-
-        self.btn(row, "Browse…", choose, small=True).pack(side="right")
-
-        footer = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        footer.pack(side="bottom", fill="x")
-
-        def sync_live_preview(*_args):
-            """Reflect uncommitted dialog values in both preview and active display."""
-            try:
-                n = int(size.get())
-                if not 18 <= n <= 120:
-                    return
-                candidate = dict(self.lyrics_style)
-                candidate.update(
-                    mode="Praise" if mode.get().startswith("Praise") else "Worship",
-                    background=bg.get().strip(), effect=effect.get(),
-                    text_color=fg.get().strip(), title_color=titlec.get().strip(),
-                    font_size=n, font=font.get().strip() or "Segoe UI", image=img.get(),
-                    bg_media=bgmedia.get(),
-                    **{key: int(value.get()) for key, value in adjustment_vars.items()},
-                    lyrics_in_effect=in_effect_var.get(), lyrics_out_effect=out_effect_var.get(),
-                    lyrics_direction=direction_var.get(), auto_transition=auto_transition_var.get(),
-                    **{key: int(value.get()) for key, value in anim_vars.items()},
-                )
-                self.lyrics_style.update(candidate)
-                self.refresh_lyrics_display()
-                self.draw_lyrics_manager_preview()
-            except (ValueError, tk.TclError):
-                pass
-
-        # Trace every editable setting so changes are visible immediately without
-        # writing lyrics_style.json. Apply remains the explicit save-to-disk action.
-        live_vars = [mode, bg, effect, fg, titlec, size, font, img, bgmedia,
-                     in_effect_var, out_effect_var, direction_var, auto_transition_var,
-                     *adjustment_vars.values(), *anim_vars.values()]
-        for live_var in live_vars:
-            live_var.trace_add("write", sync_live_preview)
-
-        def apply(target="default"):
-            try:
-                n = int(size.get())
-                if not 18 <= n <= 120:
-                    raise ValueError("Font size must be between 18 and 120.")
-                for color in (bg.get(), fg.get(), titlec.get()):
-                    if not re.fullmatch(r"#[0-9a-fA-F]{6}", color.strip()):
-                        raise ValueError("Colors must use the #RRGGBB format.")
-                if img.get() and not os.path.isfile(img.get()):
-                    raise ValueError("The selected background image could not be found.")
-                if bgmedia.get() and not os.path.isfile(bgmedia.get()):
-                    raise ValueError("The selected moving background file could not be found.")
-                chosen_mode = "Praise" if mode.get().startswith("Praise") else "Worship"
-                save_bg_profile()
-                save_anim_profile(in_profiles, active_in[0], in_keys)
-                save_anim_profile(out_profiles, active_out[0], out_keys)
-                self.lyrics_style.update(
-                    mode=chosen_mode, background=bg.get().strip(), effect=effect.get(),
-                    text_color=fg.get().strip(), title_color=titlec.get().strip(),
-                    font_size=n, font=font.get().strip() or "Segoe UI", image=img.get(),
-                    bg_media=bgmedia.get(),
-                    **{key: int(value.get()) for key, value in adjustment_vars.items()},
-                    lyrics_in_effect=in_effect_var.get(),
-                    lyrics_out_effect=out_effect_var.get(),
-                    lyrics_direction=direction_var.get(),
-                    auto_transition=auto_transition_var.get(),
-                    **{key: int(value.get()) for key, value in anim_vars.items()},
-                )
-                chosen_bg = {k: self.lyrics_style[k] for k in SONG_BG_KEYS if k in self.lyrics_style}
-                if target == "all":
-                    own = [(x, x["bg"]) for x in self.lyrics_songs if "bg" in x]
-                    for x, _ in own:
-                        del x["bg"]
-                    if not self.save_lyrics():
-                        for x, value in own:
-                            x["bg"] = value
-                        return
-                    self._default_bg = chosen_bg
-                elif song is not None and target == "song":
-                    previous = song.get("bg")
-                    song["bg"] = chosen_bg
-                    if not self.save_lyrics():
-                        if previous is None:
-                            song.pop("bg", None)
-                        else:
-                            song["bg"] = previous
-                        return
-                    self.lyrics_style.update(self._default_bg)   # the default stays as it was
-                else:
-                    self._default_bg = chosen_bg
-                    if song is not None:
-                        song.pop("bg", None)
-                        if not self.save_lyrics():
-                            return
-                LYRICS_STYLE_FILE.parent.mkdir(parents=True, exist_ok=True)
-                tmp = LYRICS_STYLE_FILE.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(self.lyrics_style, indent=2), encoding="utf-8")
-                tmp.replace(LYRICS_STYLE_FILE)
-                saved[0] = True
-                win.destroy()          # redraws the display and preview with the saved choice
-            except ValueError as exc:
-                messagebox.showwarning("Background settings", str(exc), parent=win)
-            except Exception as exc:
-                messagebox.showerror("Background settings", f"Could not apply settings: {exc}", parent=win)
-
-        def apply_all():
-            if messagebox.askyesno("Apply to all songs", "Use this background and these effects for ALL songs?\n\n"
-                                   "Songs lose their own backgrounds.", parent=win):
-                apply("all")
-
-        self.btn(footer, "Apply to all songs", apply_all).pack(side="top", fill="x", padx=14, pady=(9, 0))
-        self.btn(footer, "Cancel", win.destroy).pack(side="right", padx=(4, 14), pady=9)
-        if song:
-            self.btn(footer, "Apply to this song", lambda: apply("song"), primary=True).pack(side="right", padx=4, pady=9)
-        else:
-            self.btn(footer, "Apply background & effects", apply, primary=True).pack(side="right", padx=4, pady=9)
-
-    def lyrics_options(self):
-        """The choices in Background & Effects, for the remote page."""
-        fonts = sorted({n for n in tkfont.families(self.root) if n and not n.startswith("@")}, key=str.casefold)
-        return {"effects": {m: effects_for_mode(m) for m in ("Praise", "Worship")},
-                "mode_defaults": DEFAULT_EFFECT_BY_MODE, "fonts": fonts,
-                "in_effects": ["None"] + LYRICS_ENTRANCE_EFFECTS, "out_effects": ["None"] + LYRICS_EXIT_EFFECTS,
-                "bg_keys": list(SONG_BG_KEYS), "style_file": LYRICS_STYLE_FILE}
-
-    def refresh_lyrics_display(self):
-        for d in self.windows.values():
-            if d.mode=="lyrics":
-                d.arg["style"] = self.style_for(d.arg.get("song"))
-                d.draw_lyrics()
-
-    def present_selected_lyrics(self):
-        i=self.selected_lyric_index()
-        if i is None: return
-        song=self.lyrics_songs[i]
-        pages=[x.strip() for x in re.split(r"\n\s*\n",song.get("lyrics", "").strip()) if x.strip()]
-        if not pages: pages=[song.get("lyrics","")]
-        self.lyrics_page=0
-        self.show(self.lyrics_target,"lyrics",{"title":song.get("title","Song"),"pages":pages,"song":song,"style":self.style_for(song)})
-        self.draw_lyrics_manager_preview()
-
-    def lyrics_step(self, delta):
-        active=[d for d in self.windows.values() if d.mode=="lyrics"]
-        # Use the live presentation page count when presenting; otherwise navigate
-        # the selected song in the library preview so Next/Previous are never inert.
-        if active:
-            total=len(active[0].arg.get("pages",[]))
-        else:
-            idx=self.selected_lyric_index() if getattr(self,"lyrics_manager",None) else None
-            if idx is None:
-                return
-            song=self.lyrics_songs[idx]
-            total=len([x for x in re.split(r"\n\s*\n",song.get("lyrics","").strip()) if x.strip()])
-        if total <= 0:
-            return
-        self.lyrics_page=max(0,min(total-1,self.lyrics_page+delta))
-        for display in active:
-            display.lyrics_page=self.lyrics_page
-            display.draw_lyrics()
-        try:
-            if self.lyrics_manager and self.lyrics_manager.winfo_exists():
-                self.draw_lyrics_manager_preview()
-        except Exception:
-            pass
+                on = kind in self.stages
+                start.config(state="disabled" if on else "normal")
+                stop.config(state="normal" if on else "disabled")
+            except (AttributeError, tk.TclError):
+                pass                                    # that window was never opened, or is closed
 
     # ---------- display labels ----------
     def display_name(self, mon):
@@ -5983,206 +4945,18 @@ class App:
             s.save()
         return path
 
-    # ---------- media ----------
-    def show_media(self, mon):
-        path = self.pick_file(f"Choose a file for {self.display_name(mon)}",
-                              ("video", "audio", "image"), "media_folder", "last_media_dir")
-        if not path:
-            return
-        kind = self.settings.kind_of(path)
-        # One media item at a time: stop media on any other display first.
-        for idx, w in list(self.windows.items()):
-            if w.mode == "media" and idx != mon.idx:
-                self.close_display(idx)
-        self.show(mon, "media", (path, kind))
-        w = self.windows.get(mon.idx)
-        if not w or w.mode != "media":
-            return
-        if w.media_error:
-            messagebox.showwarning(
-                "Could not play file",
-                f"{os.path.basename(path)}\n\n{w.media_error}\n\n"
-                "Neither Windows' built-in player nor the FFmpeg player could open this file. "
-                "Check that the file is not damaged, or convert it to .mp4 (H.264).")
-            return
-        if w.player:
-            w.player.set_volume(self.media_vol_var.get(), self.media_mute_var.get())
-            if self.settings.get("media_autoplay"):
-                w.player.play()
-            else:
-                w.player.seek_start()
 
-    def active_media(self):
-        for w in self.windows.values():
-            if w.mode == "media" and w.exists():
-                return w
-        return None
 
-    def build_media_card(self, parent):
-        box = self.card(parent, fill="x", padx=16, pady=(0, 14))
-        head = self.section_head(box, "Media")
-        self.media_status = tk.Label(head, text="Nothing playing – use the Media button on a display.",
-                                     bg=PANEL, fg=MUTED, anchor="w", justify="left", font=(UI_FONT, 10),
-                                     width=1, cursor="fleur")
-        self.media_status.pack(side="left", padx=12, fill="x", expand=True)
-        # Bind after the status label is added. Tk events do not bubble from child
-        # widgets to the header, so the old order made most of the Media header
-        # appear draggable while actually ignoring the pointer on its text area.
-        self.bind_section_drag("media", head)
 
-        srow = tk.Frame(box, bg=CARD)
-        srow.pack(fill="x", padx=16, pady=(14, 0))
-        self.media_cur = tk.Label(srow, text="0:00", width=7, anchor="w", bg=CARD, fg=ACCENT_TXT,
-                                  font=(UI_FONT, 11, "bold"))
-        self.media_cur.pack(side="left")
-        self.media_seek = SeekBar(srow, on_change=self.media_seek_preview, on_commit=self.media_seek_to)
-        self.media_seek.pack(side="left", fill="x", expand=True, padx=8)
-        self.media_seek.set_enabled(False)
-        self.media_total = tk.Label(srow, text="0:00", width=7, anchor="e", bg=CARD, fg=MUTED, font=(UI_FONT, 11))
-        self.media_total.pack(side="left")
 
-        row = tk.Frame(box, bg=CARD)
-        row.pack(fill="x", padx=16, pady=(10, 16))
-        options = tk.Frame(row, bg=CARD)
-        for text, var in (("Loop", self.media_loop_var), ("Mute", self.media_mute_var)):
-            self.switch(options, text, var, self.media_options_changed).pack(side="left", padx=(0, 18))
-        crow = self.media_buttons = tk.Frame(row, bg=CARD)
-        self.btn(crow, "↺  Restart", self.media_restart)
-        self.btn(crow, "«  10s", lambda: self.media_skip(-10))
-        self.media_play_btn = self.btn(crow, "►  Play", self.media_toggle, primary=True, width=12)
-        self.btn(crow, "10s  »", lambda: self.media_skip(10))
-        self.btn(crow, "■  Stop", self.media_stop)
-        flow(crow, crow.winfo_children())
-        volume = tk.Frame(row, bg=CARD)
-        tk.Label(volume, text="Volume", bg=CARD, fg=MUTED).pack(side="left", padx=(0, 8))
-        self.media_vol_lbl = tk.Label(volume, text=f"{self.media_vol_var.get()}%", width=5, anchor="e",
-                                      bg=CARD, fg=FG, font=(UI_FONT, 10))
-        self.media_vol_lbl.pack(side="right")
-        self.media_vol_bar = SeekBar(volume, on_change=self.media_volume_dragged,
-                                     on_commit=lambda v: self.media_options_changed(), height=22, width=170)
-        self.media_vol_bar.value = self.media_vol_var.get() / 100.0
-        self.media_vol_bar.pack(side="left", fill="x", expand=True)
 
-        def arrange(wide):
-            small = not wide and 1 < row.winfo_width() < 520
-            crow.grid(row=0, column=1 if wide else 0, columnspan=1 if wide else 2, sticky="ew")
-            options.grid(row=0 if wide else 1, column=0, sticky="w", pady=(0 if wide else 10, 0))
-            volume.grid(row=0 if wide else 1, column=2 if wide else 1, sticky="e", pady=(0 if wide else 10, 0))
-            row.columnconfigure(0, weight=1, uniform="side" if wide else "")
-            row.columnconfigure(1, weight=0 if wide else 1)
-            row.columnconfigure(2, weight=1 if wide else 0, uniform="side" if wide else "")
-            if small:                      # phone width: volume gets its own line
-                volume.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        arrange(True)
-        self.arrange_media = arrange
-        row.bind("<Configure>", lambda e: arrange(not self.wide and e.width >= 1080))
 
-    def media_volume_dragged(self, fraction):
-        self.media_vol_var.set(int(round(fraction * 100)))
-        self.media_vol_lbl.config(text=f"{self.media_vol_var.get()}%")
-        self.media_volume_live()
 
-    def media_seek_preview(self, fraction):
-        w = self.active_media()
-        if w and w.player:
-            self.cfg(self.media_cur, text=fmt_ms(fraction * w.player.length()))
 
-    def media_seek_to(self, fraction):
-        w = self.active_media()
-        if w and w.player:
-            w.player.seek_to(int(fraction * w.player.length()))
-            self._seek_hold_until = time.time() + 0.7
 
-    def media_skip(self, seconds):
-        w = self.active_media()
-        if w and w.player:
-            w.player.seek_relative(seconds * 1000)
-            self._seek_hold_until = time.time() + 0.7
 
-    def media_volume_live(self):
-        w = self.active_media()
-        if w and w.player:
-            w.player.set_volume(self.media_vol_var.get(), self.media_mute_var.get())
 
-    def media_options_changed(self):
-        self.settings.set("media_loop", bool(self.media_loop_var.get()))
-        self.settings.set("media_muted", bool(self.media_mute_var.get()))
-        self.settings.set("media_volume", int(self.media_vol_var.get()))
-        self.settings.save()
-        self.media_volume_live()
-        w = self.active_media()
-        if w and w.player:
-            w.player.loop = bool(self.media_loop_var.get())
 
-    def media_toggle(self):
-        w = self.active_media()
-        if not w or not w.player:
-            return
-        p = w.player
-        if not p.started or p.ended():
-            p.restart() if p.started else p.play()
-        elif p.paused:
-            p.resume()
-        else:
-            p.pause()
-
-    def media_restart(self):
-        w = self.active_media()
-        if w and w.player:
-            w.player.restart()
-
-    def media_stop(self):
-        w = self.active_media()
-        if w and w.player:
-            w.player.rewind_and_stop()
-
-    def media_loop(self):
-        try:
-            w = self.active_media()
-            seek, cur, total = self.media_seek, self.media_cur, self.media_total
-            if not w:
-                self.cfg(self.media_status, text="Nothing playing – use the Media button on a display.", fg=MUTED)
-                self.cfg(self.media_play_btn, text="►  Play")
-                seek.set_enabled(False)
-                seek.set(0)
-                self.cfg(cur, text="0:00")
-                self.cfg(total, text="0:00")
-            elif not w.player:
-                what = "Showing image" if w.arg[1] == "image" else "Could not play"
-                self.cfg(self.media_status, text=f"{what}: {os.path.basename(w.arg[0])} on {self.display_name(w.mon)}",
-                                         fg=MUTED if w.arg[1] == "image" else BAD)
-                self.cfg(self.media_play_btn, text="►  Play")
-                seek.set_enabled(False)
-                seek.set(0)
-                self.cfg(cur, text="0:00")
-                self.cfg(total, text="0:00")
-            else:
-                p = w.player
-                if p.ended():
-                    if self.media_loop_var.get():
-                        p.restart()
-                    else:
-                        p.rewind_and_stop()
-                if not p.started:
-                    state, label = "Ready", "►  Play"
-                elif p.paused:
-                    state, label = "Paused", "►  Resume"
-                else:
-                    state, label = "Playing", "❚❚  Pause"
-                self.cfg(self.media_status, 
-                    text=f"{state}: {os.path.basename(p.path)} on {self.display_name(w.mon)}", fg=GOOD if state == "Playing" else MUTED)
-                self.cfg(self.media_play_btn, text=label)
-                length = p.length()
-                seek.set_enabled(length > 0)
-                if not seek.dragging and time.time() >= self._seek_hold_until:
-                    pos = p.position()
-                    seek.set(pos / length if length else 0)
-                    self.cfg(cur, text=fmt_ms(pos))
-                self.cfg(total, text=fmt_ms(length))
-        except Exception as e:
-            print("media loop:", e)
-        finally:
-            self.root.after(300, self.media_loop)
 
     # ---------- PowerPoint ----------
     def show_powerpoint(self, mon):
@@ -6193,6 +4967,9 @@ class App:
         self.stop_ppt()
         self.close_display(mon.idx)  # a black screen / timer / media window would sit on top of the slide show
         self.ppt_path = path
+        taken = self.stage_on(mon.idx)
+        if taken is not None:
+            self.stop_stage(taken.kind)
         self.ppt_mon = mon
         token = self.ppt_token
         self.ppt_ctl = PptController(path, (mon.idx, mon.left, mon.top, mon.w, mon.h), self.display_name(mon),
@@ -6219,61 +4996,8 @@ class App:
         except tk.TclError as e:
             self.bar_status.config(text=f"Could not show PowerPoint: {e}")
 
-    def stop_ppt(self):
-        """Ask the controller thread to end the show and close PowerPoint (in the background)."""
-        self.ppt_token += 1
-        self.stop_exporter()
-        ctl, self.ppt_ctl = self.ppt_ctl, None
-        if ctl is not None:
-            ctl.cmds.put(("end",))
-        self.bar_status.config(text="")
-        if self.ppt_remote is not None:
-            try:
-                if self.ppt_remote.winfo_exists():
-                    self.ppt_remote.withdraw()
-            except tk.TclError:
-                self.ppt_remote = None
-        return ctl
 
-    def ppt_cmd(self, *cmd):
-        if self.ppt_ctl is not None:
-            self.ppt_ctl.cmds.put(cmd)
 
-    def pump_ppt(self, token):
-        ctl = self.ppt_ctl
-        if token != self.ppt_token or ctl is None:
-            return
-        try:
-            for _ in range(20):
-                try:
-                    ev = ctl.events.get_nowait()
-                except queue.Empty:
-                    break
-                kind = ev[0]
-                if kind == "started":
-                    self.bar_status.config(text="")
-                    self.open_powerpoint_remote(ev[1])
-                elif kind == "state":
-                    self.apply_ppt_state(ev[1], ev[2])
-                elif kind == "note":
-                    self.ppt_flash(ev[1])
-                elif kind == "start_error":
-                    stage, err = ev[1], ev[2]
-                    mon = self.ppt_mon
-                    self.stop_ppt()
-                    messagebox.showerror(
-                        "Could not start PowerPoint",
-                        f"Failed while {stage}.\n\nFile: {self.ppt_path}\n"
-                        + (f"Display: {self.display_name(mon)} (Display {mon.idx})\n\n" if mon else "\n")
-                        + f"Error: {err}\n\nCheck that Microsoft PowerPoint is installed and activated, "
-                        "and that the presentation file can be opened normally.")
-                    return
-                elif kind == "closed":
-                    return
-        except Exception as e:
-            print("pump_ppt:", e)
-        if token == self.ppt_token and self.ppt_ctl is ctl:
-            self.root.after(80, lambda: self.pump_ppt(token))
 
     def stop_exporter(self, wait=False):
         if self.exporter is not None:
@@ -6282,9 +5006,6 @@ class App:
                 self.exporter.join(3)
         self.exporter = None
 
-    # ----- remote window -----
-    def ppt_folder(self):
-        return os.path.join(tempfile.gettempdir(), "DisplayControlPPT", str(self.ppt_token))
 
     def open_powerpoint_remote(self, count):
         token = self.ppt_token
@@ -6389,111 +5110,7 @@ class App:
         win.update_idletasks()
         self.root.after(50, lambda: self.pump_exporter(token))
 
-    def customize_ppt_remote_layout(self):
-        """Let the operator choose a saved arrangement for the PowerPoint remote."""
-        if not self.remote_alive():
-            return
-        dialog = tk.Toplevel(self.ppt_remote)
-        dialog.title("Customize PowerPoint Remote Layout")
-        dialog.configure(bg=CARD)
-        dialog.transient(self.ppt_remote)
-        dialog.resizable(False, False)
-        current = self.settings.get("ppt_remote_layout")
-        selected = tk.StringVar(value=current if current in ("presenter", "current_next", "all_slides", "vertical", "top_grid") else "presenter")
-        tk.Label(dialog, text="CUSTOMIZE LAYOUT", bg=CARD, fg=FG,
-                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(14, 8))
-        options = [
-            ("presenter", "Presenter View — Current slide left, Next slide and All Slides right"),
-            ("current_next", "Current + Next — Two large side-by-side previews"),
-            ("all_slides", "Slide Overview — All Slides gallery fills the workspace"),
-            ("vertical", "Vertical Presenter — Current slide above Next and All Slides"),
-            ("top_grid", "Main + Slide Cards — Main slide on top, responsive card grid below (5 per row by default)"),
-        ]
-        for value, label in options:
-            tk.Radiobutton(dialog, text=label, variable=selected, value=value,
-                           bg=CARD, fg=FG, selectcolor=INPUT, activebackground=CARD,
-                           activeforeground=FG, wraplength=440, justify="left",
-                           font=(UI_FONT, 9)).pack(anchor="w", padx=16, pady=5)
-        tk.Label(dialog, text="You can still resize the panels by dragging their dividers.",
-                 bg=CARD, fg=MUTED, font=(UI_FONT, 9)).pack(anchor="w", padx=16, pady=(6, 10))
-        row = tk.Frame(dialog, bg=CARD)
-        row.pack(fill="x", padx=12, pady=(0, 12))
-        def apply():
-            self.apply_ppt_remote_layout(selected.get(), save=True)
-            dialog.destroy()
-        self.btn(row, "Cancel", dialog.destroy).pack(side="right", padx=4)
-        self.btn(row, "Apply layout", apply, primary=True).pack(side="right", padx=4)
-        dialog.update_idletasks()
-        x = self.ppt_remote.winfo_rootx() + max(10, (self.ppt_remote.winfo_width() - dialog.winfo_width()) // 2)
-        y = self.ppt_remote.winfo_rooty() + max(10, (self.ppt_remote.winfo_height() - dialog.winfo_height()) // 2)
-        dialog.geometry(f"+{x}+{y}")
-        dialog.grab_set()
 
-    def apply_ppt_remote_layout(self, layout, save=True):
-        """Rearrange the existing preview widgets without recreating slide images."""
-        if not self.remote_alive() and not hasattr(self, "ppt_body"):
-            return
-        layout = layout if layout in ("presenter", "current_next", "all_slides", "vertical", "top_grid") else "presenter"
-        body, panes = self.ppt_body, self.ppt_panes
-        try:
-            for widget in (self.ppt_left, self.ppt_right):
-                try:
-                    body.remove(widget)
-                except tk.TclError:
-                    pass
-            for widget in (self.ppt_next_frame, self.ppt_gal_frame):
-                try:
-                    panes.remove(widget)
-                except tk.TclError:
-                    pass
-            if getattr(self, "ppt_narrow", False):   # phone width: stack everything
-                body.configure(orient="vertical")
-                panes.configure(orient="vertical")
-                panes.add(self.ppt_next_frame, minsize=80, height=120, stretch="never")
-                panes.add(self.ppt_gal_frame, minsize=100, stretch="always")
-                body.add(self.ppt_left, minsize=120, height=200, stretch="always")
-                body.add(self.ppt_right, minsize=200, stretch="always")
-            elif layout == "presenter":
-                body.configure(orient="horizontal")
-                panes.configure(orient="vertical")
-                panes.add(self.ppt_next_frame, minsize=100, height=190, stretch="never")
-                panes.add(self.ppt_gal_frame, minsize=140, stretch="always")
-                body.add(self.ppt_left, minsize=240, stretch="always")
-                body.add(self.ppt_right, minsize=200, width=340, stretch="never")
-            elif layout == "current_next":
-                body.configure(orient="horizontal")
-                panes.configure(orient="horizontal")
-                panes.add(self.ppt_next_frame, minsize=180, stretch="always")
-                body.add(self.ppt_left, minsize=240, stretch="always")
-                body.add(self.ppt_right, minsize=240, stretch="always")
-            elif layout == "all_slides":
-                body.configure(orient="horizontal")
-                panes.configure(orient="vertical")
-                panes.add(self.ppt_gal_frame, minsize=180, stretch="always")
-                body.add(self.ppt_right, minsize=300, stretch="always")
-            elif layout == "vertical":  # current on top, next + gallery below
-                body.configure(orient="vertical")
-                panes.configure(orient="horizontal")
-                panes.add(self.ppt_next_frame, minsize=180, stretch="always")
-                panes.add(self.ppt_gal_frame, minsize=180, stretch="always")
-                body.add(self.ppt_left, minsize=180, stretch="always")
-                body.add(self.ppt_right, minsize=180, stretch="always")
-            else:  # top_grid: large current slide above a full-width slide-card grid
-                body.configure(orient="vertical")
-                panes.configure(orient="vertical")
-                panes.add(self.ppt_gal_frame, minsize=180, stretch="always")
-                body.add(self.ppt_left, minsize=220, height=430, stretch="always")
-                body.add(self.ppt_right, minsize=220, stretch="always")
-            body.update_idletasks()
-            self.schedule_remote_redraw()
-            self.schedule_gallery_draw()
-            if save:
-                self.settings.set("ppt_remote_layout", layout)
-                error = self.settings.save()
-                if error:
-                    self.ppt_flash(f"Layout applied, but preference could not be saved: {error}")
-        except (tk.TclError, AttributeError) as exc:
-            print("PowerPoint remote layout:", exc)
 
     def remote_alive(self):
         try:
@@ -6507,22 +5124,6 @@ class App:
         im.load()
         return im.convert("RGB")
 
-    def get_slide(self, number):
-        """Best image available right now for a slide; never blocks on PowerPoint."""
-        if number in self.slide_cache:
-            self.slide_cache.move_to_end(number)
-            return self.slide_cache[number]
-        if number in self.ppt_hi_ready:
-            try:
-                im = self.load_image(self.exporter_path(number))
-                self.slide_cache[number] = im
-                while len(self.slide_cache) > 16:
-                    self.slide_cache.popitem(last=False)
-                return im
-            except Exception:
-                pass
-        thumb = self.ppt_thumbs[number - 1] if 0 < number <= len(self.ppt_thumbs) else None
-        return thumb or None
 
     def exporter_path(self, number):
         return os.path.join(self.ppt_folder(), f"slide_{number}.jpg")
@@ -6565,21 +5166,6 @@ class App:
         self.draw_fit(self.ppt_next_canvas, self.ppt_next_src, "ppt_next_photo",
                       "Last slide" if last else "")
 
-    # ----- thumbnail gallery (one canvas, only visible rows are drawn) -----
-    def gallery_metrics(self):
-        """Return responsive card-grid dimensions for the slide gallery."""
-        w = max(1, self.ppt_gallery.winfo_width())
-        gap = 12
-        # At the normal remote-window width this targets five cards per row.
-        # As the gallery narrows, columns reduce automatically; on wider
-        # windows they can expand without forcing a horizontal scrollbar.
-        cols = max(1, min(8, (w + gap) // (190 + gap)))
-        card_w = max(110, (w - gap * (cols + 1)) // cols)
-        image_w = max(90, card_w - 16)
-        image_h = max(50, int(image_w * 9 / 16))
-        card_h = image_h + 34
-        row_h = card_h + gap
-        return w, image_w, image_h, row_h, cols
 
     def pump_exporter(self, token):
         if token != self.ppt_token or not self.remote_alive() or self.exporter is None:
@@ -6624,154 +5210,20 @@ class App:
         finally:
             self.root.after(60, lambda: self.pump_exporter(token))
 
-    def schedule_gallery_draw(self):
-        if getattr(self, "_gal_job", None) is None:
-            self._gal_job = self.root.after_idle(self.draw_gallery)
 
-    def set_gallery_region(self, w, total):
-        region = (0, 0, int(w), int(total))
-        if region != self._gal_region:
-            self._gal_region = region
-            self.ppt_gallery.configure(scrollregion=region)
 
-    def draw_gallery(self):
-        self._gal_job = None
-        if not self.remote_alive():
-            return
-        self._drawing = True
-        try:
-            self._draw_gallery()
-        finally:
-            self._drawing = False
 
-    def _draw_gallery(self):
-        c = self.ppt_gallery
-        w, image_w, image_h, row_h, cols = self.gallery_metrics()
-        count = self.ppt_count
-        rows = (count + cols - 1) // cols
-        self.set_gallery_region(w, max(row_h * rows + 8, 1))
-        if len(self.thumb_photos) > 250:
-            self.thumb_photos.clear()
-        top = c.canvasy(0)
-        bottom = top + c.winfo_height()
-        first_row = max(0, int(top // row_h))
-        last_row = min(rows - 1, int(bottom // row_h) + 1)
-        c.delete("all")
-        cur = self.ppt_last_idx
-        gap = 12
-        card_w = max(110, (w - gap * (cols + 1)) // cols)
-        for row in range(first_row, last_row + 1):
-            for col in range(cols):
-                n = row * cols + col + 1
-                if n > count:
-                    break
-                x = gap + col * (card_w + gap)
-                y = row * row_h + 5
-                is_cur = n == cur
-                x2, y2 = x + card_w, y + image_h + 30
-                c.create_rectangle(x, y, x2, y2,
-                                   fill=ROW_CUR if is_cur else ROW,
-                                   outline=ACCENT if is_cur else THUMB_LINE,
-                                   width=2 if is_cur else 1)
-                im = self.ppt_thumbs[n - 1] if n - 1 < len(self.ppt_thumbs) else None
-                if im:
-                    key = (n, image_w, image_h)
-                    photo = self.thumb_photos.get(key)
-                    if photo is None:
-                        photo = ImageTk.PhotoImage(im.resize((image_w, image_h), RESAMPLE))
-                        self.thumb_photos[key] = photo
-                    c.create_image(x + (card_w - image_w) // 2, y + 6,
-                                   anchor="nw", image=photo)
-                else:
-                    c.create_rectangle(x + 8, y + 6, x + 8 + image_w, y + 6 + image_h,
-                                       fill="#000000", outline=THUMB_LINE)
-                    c.create_text(x + card_w // 2, y + 6 + image_h // 2,
-                                  text="…" if im is None else "no preview", fill=MUTED)
-                c.create_text(x + card_w // 2, y + image_h + 20,
-                              text=f"Slide {n}", anchor="center", fill=FG,
-                              font=(UI_FONT, 9, "bold"))
 
-    def gallery_scroll_set(self, first, last):
-        self.ppt_gal_bar.set(first, last)
-        if not self._drawing:
-            self.schedule_gallery_draw()
 
-    def gallery_yview(self, *args):
-        self.ppt_gallery.yview(*args)
-        self.schedule_gallery_draw()
 
-    def gallery_scroll(self, steps):
-        if self.remote_alive():
-            self.ppt_gallery.yview_scroll(int(steps), "units")
 
-    def gallery_see(self, n):
-        c = self.ppt_gallery
-        _, _, _, rh, cols = self.gallery_metrics()
-        rows = (self.ppt_count + cols - 1) // cols
-        total = rh * rows
-        if total <= 0:
-            return
-        self.set_gallery_region(max(1, c.winfo_width()), total)
-        row = (n - 1) // cols
-        row_top, row_bottom = row * rh, (row + 1) * rh
-        view_top = c.canvasy(0)
-        view_bottom = view_top + c.winfo_height()
-        if row_top < view_top or row_bottom > view_bottom:
-            c.yview_moveto(max(0.0, (row_top - max(0, (c.winfo_height() - rh) // 2)) / total))
 
-    def gallery_click(self, e):
-        w, _, _, rh, cols = self.gallery_metrics()
-        gap = 12
-        card_w = max(110, (w - gap * (cols + 1)) // cols)
-        x = self.ppt_gallery.canvasx(e.x)
-        y = self.ppt_gallery.canvasy(e.y)
-        col = int(max(0, x - gap) // (card_w + gap))
-        row = int(max(0, y - 5) // rh)
-        # Ignore clicks in the gutters between cards.
-        card_left = gap + col * (card_w + gap)
-        if col >= cols or x < card_left or x > card_left + card_w:
-            return
-        n = row * cols + col + 1
-        if 1 <= n <= self.ppt_count:
-            self.ppt_goto(n)
 
-    # ----- slide show control -----
-    def ppt_goto(self, number):
-        self.ppt_cmd("goto", max(1, min(max(1, self.ppt_count), int(number))))
 
-    def ppt_next(self):
-        self.ppt_cmd("next")
 
-    def ppt_previous(self):
-        self.ppt_cmd("prev")
 
-    def ppt_end(self):
-        self.stop_ppt()
 
-    def apply_ppt_state(self, idx, ended, force=False):
-        if not self.remote_alive():
-            return
-        if ended:
-            self.ppt_ended = True
-            self.ppt_position.config(text="Show ended")
-            self.ppt_next_btn.config(state="disabled")
-            return
-        self.ppt_ended = False
-        if idx == self.ppt_last_idx and not force:
-            return
-        self.ppt_last_idx = idx
-        count = self.ppt_count
-        self.ppt_position.config(text=f"Slide {idx} of {count}")
-        at_end = idx >= count and not self.settings.get("ppt_loop")
-        self.ppt_next_btn.config(state="normal", text="Last slide" if at_end else "Next ▶")
-        self.update_sources()
-        self.gallery_see(idx)
-        self.schedule_gallery_draw()
 
-    def ppt_flash(self, text):
-        if self.remote_alive():
-            self.ppt_note.config(text=text, fg=ACCENT_TXT)
-            self.root.after(3500, lambda: self.remote_alive() and self.ppt_note.config(text=""))
 
     # ---------- duplicate ----------
     def duplicate_to_multiple(self, source_mon):
@@ -6834,6 +5286,9 @@ class App:
                 return
         if self.ppt_ctl is not None and self.ppt_mon is not None and self.ppt_mon.idx == m.idx:
             self.stop_ppt()  # the slide show owns this display; replace it
+        taken = self.stage_on(m.idx)
+        if taken is not None:
+            self.stop_stage(taken.kind)  # an output was sent to the stage monitor; it takes over
         self.close_display(m.idx)
         self.windows[m.idx] = DisplayWindow(self, m, mode, arg)
 
@@ -6856,6 +5311,7 @@ class App:
             self.root.after(3000, w.close)
 
     def refresh(self):
+        self.stop_stage()  # monitors may have changed
         self.close_all()
         ndi_output.stop_all(self)
         try:
@@ -6900,6 +5356,8 @@ class App:
         return (m.live and grab_hidden_window(m.hwnd, m.w, m.h)) or black
 
     def set_test_mode(self, count, size):
+        if count and self.test_count and size == self.test_size:
+            return self.change_test_count(count)    # keep what is being presented
         ctl = self.stop_ppt()
         if ctl is not None:
             ctl.join(4)
@@ -6911,6 +5369,28 @@ class App:
         self.lyrics_target = None
         self.cfg(self.test_btn, text=f"Test mode: {count} ON" if count else "Test mode")
         self.refresh()
+
+    def change_test_count(self, count):
+        """Adds or removes test screens without closing the ones that stay."""
+        real = sum(not m.virtual for m in self.mons)
+        gone = [m for m in self.mons if m.virtual and m.idx > real + count]
+        if self.ppt_ctl is not None and self.ppt_mon is not None and any(m.idx == self.ppt_mon.idx for m in gone):
+            self.stop_ppt()
+        if gone and self.stages:
+            self.stop_stage()
+        for m in gone:
+            self.close_display(m.idx)
+            if self.lyrics_target is not None and self.lyrics_target.idx == m.idx:
+                self.lyrics_target = None
+        old = {m.idx: m for m in self.mons if m.virtual and m.idx <= real + count}
+        self.mons = [m for m in self.mons if not m.virtual]
+        self.test_count = count
+        self.add_test_mons()
+        # the same objects stay for screens that were already there: their windows point to them
+        self.mons = [old.get(m.idx, m) for m in self.mons]
+        self.cfg(self.test_btn, text=f"Test mode: {count} ON")
+        self.layout_key = None
+        self.relayout()
 
     def open_test_mode(self):
         d = tk.Toplevel(self.root)
@@ -6966,6 +5446,8 @@ class App:
         the status texts. The pictures themselves arrive through pump_preview()."""
         delay = 120
         try:
+            if self.gliding:
+                return
             if self.root.state() == "iconic":
                 self.preview.set_request(None)  # nobody is looking: stop capturing
                 delay = 500
@@ -6976,7 +5458,7 @@ class App:
             here = self.controller_monitor()
             self.windows = {i: w for i, w in self.windows.items() if w.exists()}
             shown = {w.mon.idx: w for w in self.temp if w.exists()}   # "Identify displays" numbers
-            shown = {**self.windows, **shown}
+            shown = {**{s.mon.idx: s for s in self.stages.values()}, **self.windows, **shown}
             for m in self.mons:
                 if m.virtual:
                     if m.idx in shown:
@@ -6990,8 +5472,10 @@ class App:
                 pl = w.player if w.mode == "media" else None
                 if pl is not None and w.arg[1] == "video" and getattr(pl, "started", False) and not pl.paused:
                     fast.setdefault(w.mon.idx, PreviewWorker.VIDEO)
-                elif w.mode == "lyrics" and w.arg.get("style", {}).get("bg_media"):
-                    fast.setdefault(w.mon.idx, PreviewWorker.VIDEO)
+                elif w.mode in ("lyrics", "scripture") and w.arg.get("style", {}).get("bg_media"):
+                    fast.setdefault(w.mon.idx, PreviewWorker.BACKDROP)
+            for s in self.stages.values():   # keep their previews in step with the lyrics or verse
+                fast.setdefault(s.mon.idx, PreviewWorker.BACKDROP)
             panels = []
             for m in self.mons:
                 p = self.panels.get(m.idx)
@@ -7021,6 +5505,9 @@ class App:
                 elif self.ppt_ctl is not None and self.ppt_mon is not None and self.ppt_mon.idx == m.idx:
                     active = "PowerPoint"
                     self.cfg(p["status"], text="Slide show", fg=GOOD)
+                elif self.stage_on(m.idx) is not None:
+                    active = "Stage"
+                    self.cfg(p["status"], text="Stage display", fg=GOOD)
                 else:
                     self.cfg(p["status"], text="", fg=MUTED)
                 live = bool(w) or active is not None
@@ -7038,6 +5525,8 @@ class App:
     def pump_preview(self):
         """Runs about 50 times a second. Cheap: shows pictures that are ready and moves the pointer."""
         try:
+            if self.gliding:
+                return
             res = self.preview.take_result()
             if res:
                 self.apply_preview(res)
@@ -7099,103 +5588,11 @@ class App:
             if w and w.mode == "mirror" and w.exists():
                 w.set_image(img)
 
-    # ---------- timer ----------
-    def timer_text(self):
-        return fmt(self.end_at - time.time() if self.running else self.remaining)
 
-    def refresh_timer_background_label(self):
-        label = getattr(self, "timer_bg_label", None)
-        if label is None:
-            return
-        path = self.settings.get("timer_bg_media")
-        name = os.path.basename(path) if path and os.path.isfile(path) else "No background selected"
-        try:
-            label.configure(text=name)
-        except tk.TclError:
-            pass
 
-    def browse_timer_background(self):
-        current = self.settings.get("timer_bg_media")
-        path = filedialog.askopenfilename(
-            parent=self.root, title="Choose timer background",
-            initialdir=os.path.dirname(current) if current and os.path.isfile(current) else None,
-            filetypes=[
-                ("Images and video backgrounds",
-                 "*.jpg *.jpeg *.png *.bmp *.gif *.webp *.apng *.mp4 *.m4v *.mov *.wmv *.avi *.mpg *.mpeg *.mkv *.webm"),
-                ("Still images", "*.jpg *.jpeg *.png *.bmp"),
-                ("Animated images", "*.gif *.webp *.apng"),
-                ("Videos", "*.mp4 *.m4v *.mov *.wmv *.avi *.mpg *.mpeg *.mkv *.webm"),
-                ("All files", "*.*"),
-            ])
-        if path:
-            self.settings.set("timer_bg_media", os.path.abspath(path))
-            self.settings.save()
-            self._timer_bg_path_last = None
-            self.refresh_timer_background_label()
-            self.draw_timer(self.digits)
 
-    def clear_timer_background(self):
-        self.settings.set("timer_bg_media", "")
-        self.settings.save()
-        self._timer_bg_path_last = None
-        self.refresh_timer_background_label()
-        self.draw_timer(self.digits)
 
-    def draw_timer(self, face):
-        left = self.end_at - time.time() if self.running else self.remaining
-        color = TIMER_COLORS.get(self.settings.get("timer_color"), "#ffffff") or ACCENT_TXT
-        if color == ACCENT_TXT and BG == THEMES["light"]["BG"]:
-            color = "#8fb0ff"          # the light theme's accent text is too dark on black
-        effect = self.settings.get("timer_overtime")
-        text = self.timer_text()
-        if self.done and effect == "Count up with + sign":
-            text = "+" + fmt(max(0, int(-left)))
 
-        path = self.settings.get("timer_bg_media")
-        if path and not os.path.isfile(path):
-            path = ""
-        if path != self._timer_bg_path_last:
-            # Force TimerFace to repaint its base when a background is changed or cleared.
-            self._timer_bg_path_last = path
-            face.key = None
-
-        face.show(self.settings.get("timer_style"), text, left, self.total, color, self.done, time.time(), effect)
-
-        # Each canvas gets its own decoder/request size. The dashboard preview
-        # and external displays often have different resolutions, so they must
-        # never overwrite one another's frame-size requests.
-        owner_key = id(face)
-        owner = self._timer_bg_owners.get(owner_key)
-        if owner is None:
-            owner = type("TimerBackgroundOwner", (), {})()
-            self._timer_bg_owners[owner_key] = owner
-
-        if path:
-            cfg = {"bg_media": path, "brightness": 100, "contrast": 100, "saturation": 100,
-                   "softness": 0, "effect_opacity": 100, "motion_speed": 100}
-            w, h = max(1, face.winfo_width()), max(1, face.winfo_height())
-            attr = f"_timer_bg_photo_{owner_key}"
-            if draw_moving_background(owner, face, cfg, w, h, "#000000", attr):
-                # Keep the animated image below the timer graphics.
-                face.tag_lower("movingbg")
-        else:
-            face.delete("movingbg")
-            source = getattr(owner, "_moving_bg", None)
-            if source is not None:
-                source.stop()
-                owner._moving_bg = None
-
-    def timer_loop(self):
-        if self.running:
-            self.remaining = self.end_at - time.time()
-            if self.remaining <= 0 and not self.done:
-                self.done = True
-                self.beep()
-        self.draw_timer(self.digits)
-        for w in list(self.windows.values()):
-            if w.mode == "timer" and w.exists():
-                w.update()
-        self.root.after(50, self.timer_loop)
 
     def toggle(self):
         if self.running:
@@ -7559,6 +5956,24 @@ class App:
                      ).pack(side="left", fill="x", expand=True)
         check(f, "Start media muted", v["muted"])
         tk.Frame(f, bg=CARD, height=6).pack()
+
+        f = section("Diagnostics & support")
+        tk.Label(f, text="Create a local support report containing application version, dependency status, active thread names, recent logs and recent crash reports. Settings, song lyrics and media files are not included. The report stays on this computer unless you choose to share it.",
+                 bg=CARD, fg=MUTED, font=(UI_FONT, 9), anchor="w", justify="left", wraplength=540).pack(fill="x", padx=10, pady=(2, 8))
+        def export_diagnostics():
+            target = filedialog.asksaveasfilename(parent=dlg, title="Save TanghalDeck diagnostics",
+                                                  defaultextension=".txt",
+                                                  initialfile="TanghalDeck_Diagnostics.txt",
+                                                  filetypes=[("Text report", "*.txt")])
+            if not target:
+                return
+            try:
+                saved = diagnostics.create_diagnostics_report(target)
+                messagebox.showinfo("Diagnostics exported", f"Support report saved to:\n{saved}", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("Diagnostics", f"Could not create the report:\n{exc}", parent=dlg)
+        self.btn(f, "Export diagnostics report…", export_diagnostics, small=True).pack(anchor="w", padx=10, pady=(0, 10))
+
         tk.Frame(c, bg=BG, height=12).pack()
 
         def save():
@@ -7707,7 +6122,7 @@ class App:
                         tk.Label(row, text=f"{name}:  {value}", bg=CARD, fg=FG,
                                  font=(UI_FONT, 11)).pack(side="left")
                         self.btn(row, "Copy", lambda v=value: copy(v), small=True).pack(side="right")
-                    label("Keep the key private. This PC must stay on, awake and running Tanghal Deck.", MUTED)
+                    label("This 256-bit key grants administrator access to the remote controls. Keep it private. Rotating it disconnects all remote clients. This PC must stay on, awake and running TanghalDeck.", MUTED)
                 else:
                     label("Tailscale is not connected. Install it, sign in, then click Check again.", "#ff7b7b")
             row = tk.Frame(d, bg=CARD)
@@ -7720,12 +6135,17 @@ class App:
         draw()
 
     def quit(self):
+        if self._quitting:
+            return
+        self._quitting = True
         ndi_output.stop_all(self)
         self.save_dashboard()                        # remembers the sizes you dragged
         self.remote.stop()
+        self.remote.security.close()
         if hasattr(self, "midi"): self.midi.stop()
         self.preview.stop()
         self.stop_alarm()
+        self.stop_stage()
         for owner in self._timer_bg_owners.values():
             timer_bg = getattr(owner, "_moving_bg", None)
             if timer_bg is not None:
@@ -7770,6 +6190,10 @@ def open_camera(app):
     share_test_screens(app, proc, {})
 
 
+# the rest of App lives in the app_*.py files
+import app_parts, app_ppt, app_lyrics, app_media, app_timer
+app_parts.adopt(App, globals(), app_ppt.PptPages, app_lyrics.LyricsPages, app_media.MediaPages, app_timer.TimerPages)
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--camera"]:
         import camera_qt
@@ -7777,13 +6201,17 @@ if __name__ == "__main__":
         colors = THEMES.get(system_theme() if name == "system" else name, THEMES["dark"])
         camera_qt.main(sys.argv[2], grab_hidden_window, colors)
     try:
+        import window_buttons
+        window_buttons.install_tk()
         App().root.mainloop()
-    except BaseException:
+    except BaseException as exc:
         import traceback
         text = traceback.format_exc()
         print(text)
         try:
-            (DATA_DIR / "error_log.txt").write_text(text, encoding="utf-8")
+            diagnostics.log_exception("Application startup or main loop failed", exc)
+            # Keep the legacy location readable for existing support workflows.
+            (DATA_DIR / "error_log.txt").write_text(diagnostics.redact(text), encoding="utf-8")
         except Exception:
             pass
         raise SystemExit(1)

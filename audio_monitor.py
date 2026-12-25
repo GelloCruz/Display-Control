@@ -24,7 +24,15 @@ class Reader:
         self.peaks, self.rms, self.history = [], [], []
         self.clipped, self.updated = [], time.monotonic()
         self.lock = threading.Lock()
-        threading.Thread(target=self.run, daemon=True).start()
+        self.thread = threading.Thread(target=self.run, name="audio-input-meter", daemon=True)
+        self.thread.start()
+
+    def stop(self, timeout=1.0):
+        """Stop recording and wait briefly for the recorder loop to release its device."""
+        self.alive = False
+        if self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout=max(0.0, float(timeout)))
+        return not self.thread.is_alive()
 
     def run(self):
         try:
@@ -136,7 +144,9 @@ class InputMonitor(QDialog):
     def stop(self):
         self.timer.stop()
         if self.reader:
-            self.reader.alive = False
+            self.reader.stop()
+        if self.lister:
+            self.lister.stop()
         self.reader = self.lister = None
 
     def refresh(self):
@@ -145,7 +155,7 @@ class InputMonitor(QDialog):
 
     def select(self, _=None):
         if self.reader:
-            self.reader.alive = False
+            self.reader.stop()
         self.reader, self.meters.rows = None, []
         self.view_box.clear()
         data = self.device_box.currentData()

@@ -253,15 +253,15 @@ class Library:
                          highlightbackground=ui.MUTED, highlightcolor=ui.ACCENT)
         entry.pack(side="left", fill="x", expand=True, ipady=4)
         entry.bind("<Return>", lambda e: self.run())
-        hint = tk.Label(entry, text="Search Bible Verse", bg=ui.INPUT, fg=ui.MUTED, font=(ui.UI_FONT, 12),
+        placeholder = tk.Label(entry, text="Search Bible Verse", bg=ui.INPUT, fg=ui.MUTED, font=(ui.UI_FONT, 12),
                         cursor="xterm", bd=0)
-        hint.bind("<Button-1>", lambda e: entry.focus_set())
+        placeholder.bind("<Button-1>", lambda e: entry.focus_set())
 
         def show_hint(*_):      # an overlay, so the hint is never part of what gets searched
             if self.query.get():
-                hint.place_forget()
+                placeholder.place_forget()
             else:
-                hint.place(x=8, rely=0.5, anchor="w")
+                placeholder.place(x=8, rely=0.5, anchor="w")
         self.query.trace_add("write", show_hint)
         show_hint()
         self.version = ttk.Combobox(top, state="readonly", width=16)
@@ -291,6 +291,21 @@ class Library:
         self.status = tk.Label(foot, text="Try: John 3:16-18, Juan 3:16, Psalm 23, or words such as: faith hope love",
                                bg=ui.BG, fg=ui.MUTED, anchor="w")
         self.status.pack(side="left", fill="x", expand=True, padx=10)
+        stage_row = tk.Frame(win, bg=ui.BG)     # same stage screen as in Saved Lyrics, just above Present
+        stage_row.pack(fill="x", padx=10, side="bottom")
+        tk.Label(stage_row, text="Stage screen", bg=ui.BG, fg=ui.FG).pack(side="left")
+        pick = self.stage_pick = ttk.Combobox(stage_row, state="readonly", width=26,
+                                              postcommand=lambda: app.fill_stage_picker(pick, "scripture"))
+        pick.bind("<<ComboboxSelected>>", lambda e: app.choose_stage_monitor(pick, win, "scripture"))
+        pick.pack(side="left", padx=6)
+        self.stage_start = app.btn(stage_row, "Start", lambda: app.start_stage(win, "scripture"), small=True, primary=True)
+        self.stage_start.pack(side="left")
+        self.stage_stop = app.btn(stage_row, "Stop", lambda: app.stop_stage("scripture"), small=True)
+        self.stage_stop.pack(side="left", padx=(6, 0))
+        app.fill_stage_picker(pick, "scripture")
+        if not hasattr(app, "scripture_stage_rows"):     # every open library keeps its buttons in step
+            app.scripture_stage_rows = []
+        app.scripture_stage_rows.append((self.stage_start, self.stage_stop))
         main = tk.Frame(win, bg=ui.BG)
         main.pack(fill="both", expand=True, padx=10)
         # Stable horizontal splitter. The right settings panel tracks its actual
@@ -326,7 +341,8 @@ class Library:
         view.configure(yscrollincrement=24)
 
         def wheel(e):
-            if scroll.winfo_ismapped():
+            # bind_all outlives the window, so check that the scrollbar is still there
+            if scroll.winfo_exists() and scroll.winfo_ismapped():
                 view.yview_scroll(-1 if e.delta > 0 else 1, "units")
                 return "break"
         view.bind_all("<MouseWheel>", wheel, add="+")
@@ -423,6 +439,7 @@ class Library:
         if not hasattr(app, "scripture_libs"):
             app.scripture_libs = {}
         app.scripture_libs[mon.idx] = self
+        app.sync_stage_buttons()
         animate(app, self.cv, self, lambda: self.style, self.live)
 
     def fill_versions(self):

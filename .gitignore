@@ -37,3 +37,9 @@ test_slide_*.png
 
 midi.json
 scripture_last.json
+
+# local diagnostic output (keep diagnostics.py source file)
+diagnostics/
+
+# Local remote audit logs
+remote_audit.log
