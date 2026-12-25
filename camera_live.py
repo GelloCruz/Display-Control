@@ -159,7 +159,52 @@ def microphones():
     return list(result) or list_devices()[1]
 
 
+# name: (drive, [(Hz, dB) points of the speaker/tone curve])
+AMPS = {
+    "Clean: Sparkle": (1.0, [(40, -24), (100, 0), (500, -3), (2000, 1), (4000, 4), (7000, -8), (12000, -30)]),
+    "Clean: Warm jazz": (1.2, [(40, -18), (120, 3), (800, 0), (2500, -4), (5000, -16), (10000, -36)]),
+    "Crunch: British": (4.0, [(50, -30), (120, -3), (500, 0), (1500, 4), (3000, 3), (6000, -14), (10000, -36)]),
+    "Crunch: Blues": (3.0, [(50, -24), (120, 0), (600, 3), (2000, 1), (4500, -10), (9000, -34)]),
+    "High gain: Modern": (10.0, [(50, -30), (110, 2), (600, -6), (2500, 3), (5000, -12), (9000, -40)]),
+    "Clean: American combo": (1.4, [(50, -20), (110, 1), (500, -5), (2000, 0), (4000, 5), (6500, -4), (11000, -30)]),
+    "Clean: American big stage": (0.8, [(40, -12), (90, 2), (600, -6), (2500, 2), (5000, 3), (8000, -10), (13000, -30)]),
+    "Crunch: American tweed": (3.5, [(60, -20), (150, 2), (700, 2), (2500, 1), (4000, -6), (8000, -30)]),
+    "Bass: Vintage warm": (2.5, [(30, -10), (80, 4), (300, 1), (1200, -5), (3000, -18), (8000, -40)]),
+    "Bass: Modern punch": (1.2, [(30, -10), (70, 3), (400, -5), (1500, 2), (3500, 1), (9000, -24)]),
+    "Keys: Warm piano": (0.5, [(30, -6), (150, 1), (1000, 0), (4000, -3), (10000, -10), (16000, -24)]),
+    "Keys: Bright piano": (0.5, [(30, -8), (200, -2), (1000, 0), (4000, 3), (10000, 2), (16000, -10)]),
+    "Keys: Electric piano": (1.5, [(40, -10), (200, 2), (1500, 0), (3000, 1), (6000, -10), (12000, -30)]),
+    "Drums: Punchy": (0.5, [(30, -8), (80, 3), (400, -5), (2000, 0), (5000, 3), (10000, 1), (16000, -10)]),
+    "Drums: Warm vintage": (1.2, [(30, -6), (90, 3), (500, 0), (2500, -2), (6000, -5), (12000, -18)]),
+    "Drums: Bright open": (0.5, [(30, -10), (100, 0), (600, -3), (3000, 1), (8000, 4), (16000, -4)]),
+    "Bass: Full": (1.8, [(30, -8), (80, 4), (400, -2), (1500, 0), (4000, -18), (8000, -40)]),
+}
+
+
+def amp_filter(numpy, name):
+    hz, db = zip(*AMPS[name][1])
+    freqs = numpy.fft.rfftfreq(1024, 1 / 48000)
+    gain = 10 ** (numpy.interp(freqs, hz, db) / 20)
+    impulse = numpy.roll(numpy.fft.irfft(gain), 127)[:255]
+    return (impulse * numpy.hamming(255)).astype("float32")
+
+
 class Channel:
+    amp, amp_state = "", None
+
+    def apply_amp(self, numpy, data):
+        """Soft distortion followed by a speaker-style tone curve."""
+        if self.amp not in AMPS:
+            return data
+        if not self.amp_state or self.amp_state[0] != self.amp:
+            self.amp_state = [self.amp, amp_filter(numpy, self.amp), numpy.zeros((254, 2), dtype="float32")]
+        _name, impulse, tail = self.amp_state
+        drive = AMPS[self.amp][0]
+        shaped = numpy.tanh(data * drive) * (0.2 / math.tanh(0.2 * drive))
+        joined = numpy.concatenate((tail, shaped))
+        self.amp_state[2] = joined[-254:]
+        return numpy.column_stack([numpy.convolve(joined[:, i], impulse, "valid") for i in (0, 1)]).astype("float32")
+
     """Reads one sound device all the time. Microphones go through FFmpeg, desktop audio through soundcard."""
     def __init__(self, name, loopback, errors):
         self.name, self.loopback, self.errors = name, loopback, errors
@@ -169,6 +214,26 @@ class Channel:
         self.alive = bool(name)
         self.count, self.pick, self.trim = 0, (0, 1), None   # inputs, streamed pair (None: all), volume per input
         self.input_levels = []
+        self.muted, self.solo, self.pan = False, False, 0.0
+        # Per-channel DSP controls. Defaults are neutral / bypassed so existing
+        # projects sound exactly as before until the user enables processing.
+        self.eq_bass_db = 0.0
+        self.eq_mid_db = 0.0
+        self.eq_treble_db = 0.0
+        self.gate_threshold_db = -60.0  # -60 dB = gate disabled
+        self.comp_threshold_db = 0.0   # 0 dB = compressor disabled
+        self.comp_ratio = 1.0
+        self.highpass, self.clipped = 0.0, False
+        self.delay_ms, self.reverb = 0.0, 0.0
+        self._held, self._combs = None, None
+        self.effect, self._fx, self._fx_on = 0.0, {}, 0
+        for attr, value in SOUND_DEFAULTS.items():
+            setattr(self, attr, value)
+        self._hp = [[0.0, 0.0], [0.0, 0.0]]
+        self._lp_low = None
+        self._lp_high = None
+        self._gate_gain = 1.0
+        self._comp_gain = 1.0
         if self.alive:
             threading.Thread(target=self.run, daemon=True).start()
 
@@ -194,11 +259,247 @@ class Channel:
             data = data[:, :2]
         if data.ndim != 2 or data.shape[1] != 2:
             raise RuntimeError(f"Unsupported audio format from {self.name}: {data.shape}")
-        data = data * self.gain
+        if not self.loopback and len(data):
+            # A one-sided mic (signal on only one input) is sent to both ears.
+            left, right = numpy.abs(data).max(axis=0)
+            if min(left, right) < 1e-4 and max(left, right) > 0.003:
+                data = numpy.repeat(data[:, [0 if left > right else 1]], 2, axis=1)
+        data = self.apply_amp(numpy, data) * self.gain
+        # Constant-power style balance control; zero is bit-for-bit neutral.
+        pan = max(-1.0, min(1.0, float(self.pan)))
+        if pan < 0.0:
+            data[:, 1] *= 1.0 + pan
+        elif pan > 0.0:
+            data[:, 0] *= 1.0 - pan
         if len(data):
+            data = self.process_audio(numpy, data)
+            data = self.apply_effect(numpy, data)
+            data = self.apply_reverb(numpy, data)
+            data = self.apply_delay(numpy, data)
             peaks = numpy.abs(data).max(axis=0)
+            if peaks.max() >= 0.99:
+                self.clipped = True
             self.levels = [max(-60.0, 20 * math.log10(float(p) + 1e-9)) for p in peaks]
         self.chunks.append(data)
+
+    # repeats: (milliseconds, how much feeds back, how loud)
+    REPEATS = {"Echo": (300, 0.45, 0.5), "Big hall echo": (450, 0.6, 0.55),
+               "Voice delay": (180, 0.0, 0.7), "Worship delay": (625, 0.4, 0.45), "Double voice": (30, 0.0, 0.8)}
+
+    def apply_effect(self, numpy, data):
+        index = int(self.effect)
+        if index != self._fx_on:                            # start fresh after a change
+            self._fx, self._fx_on = {}, index
+        if not 0 < index < len(VOICE_EFFECTS):
+            return data
+        name = VOICE_EFFECTS[index]
+        level = float(self.fx_level)
+        if name in ADDED_EFFECTS:
+            wet = self.render_effect(numpy, data, name) - data      # only the repeats
+            return (data + self.shelves(numpy, wet) * 2 * (0.5 if level < 0 else level)).astype("float32")
+        mix = 1.0 if level < 0 else level
+        wet = self.shelves(numpy, self.render_effect(numpy, data, name))
+        return (data * (1 - mix) + wet * mix).astype("float32")
+
+    def shelves(self, numpy, x):
+        """Low and High knobs of the effect, in dB."""
+        if not (self.fx_low or self.fx_high):
+            return x
+        lows = self._fx.setdefault("eq", [[0.0, 0.0], [0.0, 0.0]])
+        low = one_pole(numpy, x, math.exp(-2 * math.pi * 250 / 48000), lows[0])
+        high = x - one_pole(numpy, x, math.exp(-2 * math.pi * 3000 / 48000), lows[1])
+        return x + (10 ** (self.fx_low / 20) - 1) * low + (10 ** (self.fx_high / 20) - 1) * high
+
+    def render_effect(self, numpy, data, name):
+        fx, p1, p2 = self._fx, float(self.fx_p1), float(self.fx_p2)
+        if name in self.REPEATS:
+            ms, feedback, level = self.REPEATS[name]
+            samples = max(1100, int(48 * ms * (0.5 + p1)))
+            feedback = max(0.0, min(0.8, feedback + (p2 - 0.5) * 0.7))
+            line = fx.get("line")
+            if line is None or len(line) != samples:
+                line = numpy.zeros((samples, 2), dtype="float32")
+            out = data.copy()
+            for start in range(0, len(data), 1024):         # shorter than every repeat time
+                x = data[start:start + 1024]
+                n = len(x)
+                old = line[:n].copy()
+                line = numpy.concatenate((line[n:], x + feedback * old))
+                out[start:start + n] += level * old
+            fx["line"] = line
+            return out
+        if name == "Robot":
+            t = fx.get("t", 0) + numpy.arange(len(data))
+            fx["t"] = (int(t[-1]) + 1) % 48000
+            return (data * numpy.sin(2 * numpy.pi * 60 * 8 ** (p1 - 0.5) * t / 48000)[:, None]).astype("float32")
+        if name in ("Telephone", "Megaphone"):
+            states = fx.setdefault("states", [[0.0, 0.0] for _ in range(4)])
+            for state in states[:2]:                        # cut below 300 Hz
+                data = data - one_pole(numpy, data, math.exp(-2 * math.pi * 300 * 4 ** (p1 - 0.5) / 48000), state)
+            for state in states[2:]:                        # cut above 3000 Hz
+                data = one_pole(numpy, data, math.exp(-2 * math.pi * 3000 / 48000), state)
+            if name == "Megaphone":
+                data = numpy.tanh(data * 6.0 * 8 ** (p1 - 0.5)) * 0.5
+            return data.astype("float32")
+        if name == "Warm and bright":                       # soft saturation, fuller lows, airy highs
+            lows = fx.setdefault("warm", [[0.0, 0.0], [0.0, 0.0]])
+            low = one_pole(numpy, data, math.exp(-2 * math.pi * 250 / 48000), lows[0])
+            air = data - one_pole(numpy, data, math.exp(-2 * math.pi * 5000 / 48000), lows[1])
+            body = data + low * p1 * 0.8 + air * p2 * 1.6
+            return (numpy.tanh(body * 1.5) / 1.5).astype("float32")
+        if name == "Chorus":                                # a second voice that drifts slightly in time
+            n, keep = len(data), 2400
+            history = fx.get("chorus")
+            if history is None:
+                history = numpy.zeros((keep, 2), dtype="float32")
+            joined = numpy.concatenate((history, data))
+            fx["chorus"] = joined[-keep:]
+            step = 2 * math.pi * 0.8 * 4 ** (p1 - 0.5) / 48000
+            phase = fx.get("lfo", 0.0) + numpy.arange(n) * step
+            fx["lfo"] = float((phase[-1] + step) % (2 * math.pi))
+            at = keep + numpy.arange(n) - (960 + 576 * p2 * numpy.sin(phase))
+            left = at.astype(int)
+            frac = (at - left)[:, None]
+            copy = joined[left] * (1 - frac) + joined[left + 1] * frac
+            return (data + 0.7 * copy).astype("float32")
+        if name in ("Ambient swell", "Shimmer"):            # long wash; Shimmer adds an octave above
+            source = data
+            if name == "Shimmer":
+                source = data * (1 - p2 * 0.7) + self.pitch(numpy, data, 2.0) * p2 * 0.7
+            lines = fx.get("wash")
+            if lines is None:
+                lines = [numpy.zeros((k, 2), dtype="float32") for k in (2399, 2909, 3449, 4093)]
+            feedback = 0.72 + 0.22 * p1                     # Decay knob
+            wet = numpy.zeros_like(data)
+            for start in range(0, len(data), 1024):
+                x = source[start:start + 1024]
+                n = len(x)
+                for i, line in enumerate(lines):
+                    out = line[:n].copy()
+                    lines[i] = numpy.concatenate((line[n:], x + feedback * out)).astype("float32")
+                    wet[start:start + n] += out * 0.2
+            fx["wash"] = lines
+            return data + wet
+        ratio = (0.75 if name == "Deep voice" else 1.5) * 2 ** (p1 - 0.5)
+        return self.pitch(numpy, data, ratio)
+
+    def pitch(self, numpy, data, ratio):
+        """Two read points sweep through recent sound and fade into each other."""
+        fx, size, n = self._fx, 2048, len(data)
+        history = fx.get("history")
+        if history is None:
+            history = numpy.zeros((size + 2, 2), dtype="float32")
+        joined = numpy.concatenate((history, data))
+        fx["history"] = joined[-len(history):]
+        phase = fx.get("phase", 0.0) + numpy.arange(n) * (1.0 - ratio) / size
+        fx["phase"] = float((phase[-1] + (1.0 - ratio) / size) % 1.0)
+        out = numpy.zeros((n, 2))
+        for offset in (0.0, 0.5):
+            p = (phase + offset) % 1.0
+            at = len(history) + numpy.arange(n) - p * size - 1
+            left = at.astype(int)
+            frac = (at - left)[:, None]
+            out += (joined[left] * (1 - frac) + joined[left + 1] * frac) * (numpy.sin(numpy.pi * p) ** 2)[:, None]
+        return out.astype("float32")
+
+    def apply_reverb(self, numpy, data):
+        """Small room reverb: four feedback echoes of different lengths, worked in blocks."""
+        if not self.reverb:
+            self._combs = None
+            return data
+        room = max(0, min(2, int(self.rv_type)))
+        if self._combs is None or self._room != room:
+            self._room, self._tone = room, [0.0, 0.0]
+            self._combs = [numpy.zeros((n, 2), dtype="float32") for n in REVERB_SIZES[room]]
+        feedback = 0.6 + 0.3 * float(self.rv_time)
+        wet = numpy.zeros_like(data)
+        for start in range(0, len(data), 1024):                 # never longer than the shortest echo
+            x = data[start:start + 1024]
+            n = len(x)
+            for i, line in enumerate(self._combs):
+                out = line[:n].copy()
+                self._combs[i] = numpy.concatenate((line[n:], x + feedback * out))
+                wet[start:start + n] += out * 0.25
+        cutoff = 800 * 25 ** float(self.rv_tone)                # Tone: dark to bright
+        wet = one_pole(numpy, wet, math.exp(-2 * math.pi * cutoff / 48000), self._tone)
+        return (data + wet * float(self.reverb)).astype("float32")
+
+    def apply_delay(self, numpy, data):
+        """Holds this input back by delay_ms so it lines up with the others."""
+        samples = int(48 * max(0.0, min(500.0, float(self.delay_ms))))
+        if not samples:
+            self._held = None
+            return data
+        if self._held is None:
+            self._held = numpy.zeros((samples, 2), dtype="float32")
+        elif len(self._held) != samples:                        # setting changed while running
+            pad = numpy.zeros((max(0, samples - len(self._held)), 2), dtype="float32")
+            self._held = numpy.concatenate((pad, self._held))[-samples:]
+        joined = numpy.concatenate((self._held, data))
+        self._held = joined[len(data):]
+        return joined[:len(data)].astype("float32")
+
+    def process_audio(self, numpy, data):
+        """Lightweight 48 kHz stereo gate, 3-band EQ and compressor.
+
+        Processing runs on the capture thread before samples enter the mixer,
+        so the master bus, stream encoder and recording all receive the same
+        processed signal. Neutral defaults add no intentional coloration.
+        """
+        frames = len(data)
+        if not frames:
+            return data
+        duration = frames / 48000.0
+
+        # Three-band EQ using two stateful one-pole low-pass filters. The
+        # recursive filter work is limited to the small audio capture block.
+        bass_db = float(self.eq_bass_db)
+        mid_db = float(self.eq_mid_db)
+        treble_db = float(self.eq_treble_db)
+        if bass_db or mid_db or treble_db:
+            if self._lp_low is None:
+                self._lp_low = numpy.zeros(2)
+                self._lp_high = numpy.zeros(2)
+            low = one_pole(numpy, data, math.exp(-2.0 * math.pi * 180.0 / 48000.0), self._lp_low)
+            upper = one_pole(numpy, data, math.exp(-2.0 * math.pi * 3200.0 / 48000.0), self._lp_high)
+            mid = upper - low
+            high = data - upper
+            gb, gm, gh = (10.0 ** (v / 20.0) for v in (bass_db, mid_db, treble_db))
+            data = low * gb + mid * gm + high * gh
+
+        # Low cut (high-pass near 90 Hz, 12 dB per octave) for rumble and handling noise.
+        if self.highpass:
+            a = math.exp(-2.0 * math.pi * 90.0 / 48000.0)
+            for state in self._hp:
+                data = data - one_pole(numpy, data, a, state)
+
+        # Noise gate: block RMS with smoothed attenuation to avoid abrupt cuts.
+        gate_db = float(self.gate_threshold_db)
+        if gate_db > -60.0:
+            rms = float(numpy.sqrt(numpy.mean(data * data) + 1e-12))
+            level_db = 20.0 * math.log10(rms + 1e-9)
+            target = 1.0 if level_db >= gate_db else 0.08
+            coeff = 1.0 - math.exp(-duration / (0.035 if target < self._gate_gain else 0.16))
+            self._gate_gain += (target - self._gate_gain) * coeff
+            data = data * self._gate_gain
+        else:
+            self._gate_gain = 1.0
+
+        # Compressor: linked stereo detector and smoothed gain reduction.
+        threshold = float(self.comp_threshold_db)
+        ratio = max(1.0, float(self.comp_ratio))
+        if threshold < 0.0 and ratio > 1.0:
+            peak = float(numpy.sqrt(numpy.mean(data * data) + 1e-12))
+            level_db = 20.0 * math.log10(peak + 1e-9)
+            over = max(0.0, level_db - threshold)
+            reduction_db = over * (1.0 - 1.0 / ratio)
+            target = 10.0 ** (-reduction_db / 20.0)
+            coeff = 1.0 - math.exp(-duration / (0.025 if target < self._comp_gain else 0.18))
+            self._comp_gain += (target - self._comp_gain) * coeff
+            data = data * self._comp_gain
+        else:
+            self._comp_gain = 1.0
+        return numpy.asarray(data, dtype=numpy.float32)
 
     def run(self):
         try:
@@ -268,14 +569,94 @@ class Channel:
             self.proc.kill()
 
 
+def one_pole(numpy, x, a, state):
+    """y[n] = a*y[n-1] + (1-a)*x[n] for a stereo block, without a per-sample loop. Updates state."""
+    n = len(x)
+    powers = a ** numpy.arange(n + 1)
+    kernel = (1.0 - a) * powers[:n]
+    y = numpy.column_stack([numpy.convolve(x[:, i], kernel)[:n] + powers[1:] * state[i] for i in (0, 1)])
+    state[0], state[1] = y[-1]
+    return y
+
+
+VOICE_EFFECTS = ("Effect: off", "Echo", "Big hall echo", "Voice delay", "Double voice",
+                 "Deep voice", "Chipmunk", "Robot", "Telephone", "Megaphone",
+                 "Worship delay", "Ambient swell", "Shimmer", "Chorus", "Warm and bright")
+# these are added on top of the voice; the others replace it
+ADDED_EFFECTS = ("Echo", "Big hall echo", "Voice delay", "Double voice", "Worship delay",
+                 "Ambient swell", "Shimmer", "Chorus")
+
+
+REVERB_TYPES = ("Room", "Hall", "Plate")
+REVERB_SIZES = ((1063, 1151, 1277, 1361), (1423, 1559, 1693, 1867), (1031, 1093, 1171, 1249))
+SOUND_DEFAULTS = {"rv_type": 1.0, "rv_tone": 0.8, "rv_time": 0.5,
+                  "fx_level": -1.0, "fx_p1": 0.5, "fx_p2": 0.5, "fx_low": 0.0, "fx_high": 0.0}
+
+
+class Headphones(threading.Thread):
+    """Plays the listening mix on its own output. It never feeds the stream or the recording."""
+    def __init__(self, name, errors):
+        super().__init__(daemon=True)
+        self.name_, self.errors, self.alive = name, errors, True
+        self.blocks = collections.deque(maxlen=10)         # room to absorb uneven timing
+        self.start()
+
+    def run(self):
+        try:
+            import soundcard
+            com_init()
+        except Exception as e:
+            self.errors.append(f"Headphone output failed: {e}")
+            return
+        reported = False
+        while self.alive:                                   # reopen after an unplug or driver error
+            try:
+                device = next(d for d in soundcard.all_speakers() if d.name == self.name_)
+                with device.player(samplerate=48000, channels=2, blocksize=CHUNK * 4) as player:
+                    filling, last = True, time.monotonic()
+                    while self.alive:
+                        if filling and len(self.blocks) < 4:
+                            time.sleep(0.005)
+                        elif self.blocks:
+                            filling, last = False, time.monotonic()
+                            player.play(self.blocks.popleft())
+                        else:
+                            filling = time.monotonic() - last > 0.1
+                            time.sleep(0.005)
+            except Exception as e:
+                if not reported:
+                    self.errors.append(f"Headphone output failed ({self.name_}): {e}")
+                    reported = True
+                time.sleep(1)
+
+
 class Mixer:
+    phones, mute_all = None, False
+    bus = None                  # shared reverb and loudness meter (mixer_view.Bus)
+
     """Adds the channels together at a steady pace and sends the result to FFmpeg."""
     def __init__(self):
         self.channels, self.sink, self.alive = {}, None, True
+        self.channel_lock = threading.RLock()
         self.levels, self.heard, self.limit = [-60.0, -60.0], 0.0, 1.0   # the final mix
         self.volume = 1.0                                                  # master fader
         self.delay, self.backlog = 0, collections.deque()                  # delay is in 20 ms blocks
         threading.Thread(target=self.run, daemon=True).start()
+
+    def channel_snapshot(self):
+        with self.channel_lock:
+            return list(self.channels.items())
+
+    def set_channel(self, key, channel):
+        with self.channel_lock:
+            self.channels[key] = channel
+
+    def remove_channel(self, key):
+        with self.channel_lock:
+            channel = self.channels.pop(key, None)
+        if channel:
+            channel.close()
+        return channel
 
     def run(self):
         import numpy
@@ -290,7 +671,13 @@ class Mixer:
             if now - due > period:
                 due = now
             total = numpy.zeros((CHUNK, 2), dtype="float32")
-            for ch in list(self.channels.values()):
+            channels = self.channel_snapshot()
+            send = numpy.zeros((CHUNK, 2), dtype="float32")
+            cue, any_solo = numpy.zeros((CHUNK, 2), dtype="float32"), False
+            for _key, ch in channels:
+                inactive = getattr(ch, "muted", False)
+                solo = getattr(ch, "solo", False)
+                any_solo = any_solo or solo
                 # Pre-buffer four blocks to absorb small capture-thread delays.
                 if not ch.ready:
                     if len(ch.chunks) >= 4:
@@ -302,15 +689,22 @@ class Mixer:
                     if len(ch.chunks) > 8:
                         while len(ch.chunks) > 6:
                             ch.chunks.popleft()
-                    part = ch.chunks.popleft()
-                    if len(part) < CHUNK:
-                        padded = numpy.zeros((CHUNK, 2), dtype="float32")
-                        padded[:len(part)] = part
-                        part = padded
-                    elif len(part) > CHUNK:
-                        part = part[:CHUNK]
-                    total += part
+                    part = ch.chunks.popleft()  # drain even while muted; never replay stale audio
+                    if not inactive:
+                        if len(part) < CHUNK:
+                            padded = numpy.zeros((CHUNK, 2), dtype="float32")
+                            padded[:len(part)] = part
+                            part = padded
+                        elif len(part) > CHUNK:
+                            part = part[:CHUNK]
+                        total += part
+                        send += part * getattr(ch, "send", 0.0)
+                        if solo:                    # headphones only, the live mix is unchanged
+                            cue += part
             # Limiter: turn down at once when the sum is too loud, then recover slowly.
+            if self.bus:
+                total += self.bus.reverb(numpy, send)
+            self.auto_level(numpy, total)
             total *= self.volume
             peak = float(numpy.abs(total).max())
             self.limit = min(0.97 / peak if peak > 0.97 else 1.0, self.limit + 0.01)
@@ -322,12 +716,35 @@ class Mixer:
             while len(self.backlog) > self.delay + 1:
                 self.backlog.popleft()
             total = self.backlog[0] if len(self.backlog) > self.delay else numpy.zeros_like(total)
+            if self.mute_all:
+                total = numpy.zeros_like(total)
+                self.levels = [-60.0, -60.0]
+            if self.bus:
+                self.bus.measure(numpy, total)
+            phones = self.phones
+            if phones:
+                program = self.backlog[-1]          # the mix before the stream delay
+                phones.blocks.append(numpy.clip(cue if any_solo else program, -1, 1))
             sink = self.sink
             if sink:
                 try:
                     sink.sendall((numpy.clip(total, -1, 1) * 32767).astype("<i2").tobytes())
                 except OSError:
                     self.sink = None
+
+    auto, auto_gain = False, 1.0
+
+    def auto_level(self, numpy, total):
+        """Slowly bring the mix toward -18 dB average, within -6 to +12 dB."""
+        if not self.auto:
+            self.auto_gain = 1.0
+            return
+        rms = float(numpy.sqrt(numpy.mean(total ** 2)))
+        if rms > 0.0056:                        # below -45 dB: hold, so room noise is not raised
+            wanted = max(0.5, min(4.0, 0.126 / rms))
+            speed = 0.08 if wanted < self.auto_gain else 0.005      # down fast, up gently
+            self.auto_gain += (wanted - self.auto_gain) * speed
+        total *= self.auto_gain
 
     def accept(self, server):
         try:

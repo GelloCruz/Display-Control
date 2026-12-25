@@ -1,3 +1,9 @@
+# 1.1.28
+
+- Audio Mixer: Narrow view, Channels list, peak hold, groups, shared reverb, Inspector, LUFS meter, drag to reorder, strip colours.
+- Scenes: fade between scenes, including IN strips and Beta test.
+- Errors are now saved to a log file.
+
 # 1.1.27
 
 - Updater: corrected GitHub release lookup to use the TanghalDeck repository.

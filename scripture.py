@@ -14,7 +14,9 @@ ALIASES = {"gn": 0, "ex": 1, "ps": 18, "awit": 18, "mga awit": 18, "kawikaan": 1
  "marcos": 40, "lk": 41, "lucas": 41, "jn": 42, "juan": 42, "gawa": 43, "roma": 44, "php": 49, "jas": 58,
  "santiago": 58, "pahayag": 65, "isaias": 22, "1 juan": 61, "1 corinto": 45, "2 corinto": 46}
 DEFAULT_STYLE = {"font": "Segoe UI", "font_size": 48, "text_color": "#ffffff", "background": "#0b1026",
-                 "width": 85, "height": 75, "align": "center", "bg_media": ""}
+                 "width": 85, "height": 75, "align": "center", "bg_media": "",
+                 "brightness": 100, "contrast": 100, "saturation": 100,
+                 "softness": 0, "effect_opacity": 100, "motion_speed": 100}
 ALIGNMENTS = ("left", "center", "right", "justify")
 
 def find_book(name):
@@ -147,7 +149,7 @@ def animate(app, cv, owner, style, live=lambda: None):
     job = [None]
 
     def tick():
-        cfg = dict(style(), effect_opacity=100)
+        cfg = dict(style())
         w, h = cv.winfo_width(), cv.winfo_height()
         shown = w > 1 and ui.draw_moving_background(owner, cv, cfg, w, h, backdrop(cfg), "verse_bg_photo",
                     shade=True, borrow=getattr(live(), "_moving_bg", None))
@@ -220,6 +222,14 @@ class Library:
         self.user_dir = ui.DATA_DIR / "my_bibles"
         self.style_file = ui.DATA_DIR / "scripture_style.json"
         self.last_file = ui.DATA_DIR / "scripture_last.json"
+        self.custom_file = ui.DATA_DIR / "custom_scriptures.json"
+        self.custom_verses = []
+        try:
+            loaded = json.loads(self.custom_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                self.custom_verses = [x for x in loaded if isinstance(x, dict) and x.get("text", "").strip()]
+        except (OSError, ValueError):
+            pass
         self.style = dict(DEFAULT_STYLE)
         try:
             self.style.update(json.loads(self.style_file.read_text(encoding="utf-8")))
@@ -259,6 +269,7 @@ class Library:
         self.version.bind("<<ComboboxSelected>>", lambda e: self.change_version())
         app.btn(top, "Search", self.run, small=True, primary=True).pack(side="left")
         app.btn(top, "Import version…", self.import_version, small=True).pack(side="left", padx=(6, 0))
+        app.btn(top, "Add Bible Verse…", self.add_custom_verse, small=True).pack(side="left", padx=(6, 0))
         self.fill_versions()
         tk.Label(win, text="Import version needs a Bible file saved on this computer: Zefania XML, CSV/TSV "
                  "(book, chapter, verse, text) or JSON (all 66 books). PDF and Word files will not work.",
@@ -270,53 +281,74 @@ class Library:
         app.btn(foot, "Present", self.present, primary=True).pack(side="left")
         app.btn(foot, "◀ Previous", lambda: self.step(-1), small=True).pack(side="left", padx=6)
         app.btn(foot, "Next ▶", lambda: self.step(1), small=True).pack(side="left")
+        self.edit_btn = app.btn(foot, "Edit Verse", self.edit_custom_verse, small=True)
+        self.edit_btn.pack(side="left", padx=(8, 0))
+        self.delete_btn = app.btn(foot, "Delete Verse", self.delete_custom_verse, small=True)
+        self.delete_btn.pack(side="left", padx=(5, 0))
+        self.edit_btn.config(state="disabled")
+        self.delete_btn.config(state="disabled")
         app.btn(foot, "Default", self.reset_style, small=True).pack(side="right")
         self.status = tk.Label(foot, text="Try: John 3:16-18, Juan 3:16, Psalm 23, or words such as: faith hope love",
                                bg=ui.BG, fg=ui.MUTED, anchor="w")
         self.status.pack(side="left", fill="x", expand=True, padx=10)
         main = tk.Frame(win, bg=ui.BG)
         main.pack(fill="both", expand=True, padx=10)
-        side = tk.Frame(main, bg=ui.BG)        # settings panel: scrolls when the window is short
-        side.pack(side="right", fill="y", padx=(10, 0))
-        view = tk.Canvas(side, bg=ui.BG, highlightthickness=0, height=1)
-        view.pack(side="left", fill="y")
-        scroll = ttk.Scrollbar(side, command=view.yview)
-        view.config(yscrollcommand=scroll.set)
+        # Stable horizontal splitter. The right settings panel tracks its actual
+        # viewport width; its contents no longer force the pane wider than the window.
+        panes = ttk.Panedwindow(main, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+        left_panel = tk.Frame(panes, bg=ui.BG)
+        side = tk.Frame(panes, bg=ui.BG, width=410)
+        panes.add(left_panel, weight=4)
+        panes.add(side, weight=1)
+
+        view = tk.Canvas(side, bg=ui.BG, highlightthickness=0, bd=0)
+        scroll = ttk.Scrollbar(side, orient="vertical", command=view.yview)
+        view.configure(yscrollcommand=scroll.set)
+        view.pack(side="left", fill="both", expand=True)
         right = tk.Frame(view, bg=ui.BG)
-        view.create_window(0, 0, window=right, anchor="nw")
+        right_window = view.create_window((0, 0), window=right, anchor="nw")
 
         def fit(_=None):
-            w, h = right.winfo_reqwidth(), right.winfo_reqheight()
-            view.config(width=w, scrollregion=(0, 0, w, h))
-            if h > view.winfo_height() > 1:
-                scroll.pack(side="right", fill="y")
-            else:
+            viewport_w = max(1, view.winfo_width())
+            requested_h = right.winfo_reqheight()
+            view.itemconfigure(right_window, width=viewport_w)
+            view.configure(scrollregion=(0, 0, viewport_w, requested_h))
+            if requested_h > view.winfo_height() > 1:
+                if not scroll.winfo_ismapped():
+                    scroll.pack(side="right", fill="y")
+            elif scroll.winfo_ismapped():
                 scroll.pack_forget()
                 view.yview_moveto(0)
+
         right.bind("<Configure>", fit)
         view.bind("<Configure>", fit)
+        view.configure(yscrollincrement=24)
 
         def wheel(e):
-            if str(e.widget).startswith(str(side)) and scroll.winfo_ismapped():
+            if scroll.winfo_ismapped():
                 view.yview_scroll(-1 if e.delta > 0 else 1, "units")
-        win.bind("<MouseWheel>", wheel)
-        view.config(yscrollincrement=30)
-        self.list = tk.Listbox(main, selectmode="extended", bg=ui.INPUT, fg=ui.FG, activestyle="none",
-                               font=(ui.UI_FONT, 10), exportselection=False, relief="flat")
-        bar = ttk.Scrollbar(main, command=self.list.yview)
+                return "break"
+        view.bind_all("<MouseWheel>", wheel, add="+")
+        self.list = tk.Listbox(left_panel, selectmode="extended", bg=ui.INPUT, fg=ui.FG,
+                               activestyle="none", font=(ui.UI_FONT, 10),
+                               exportselection=False, relief="flat")
+        bar = ttk.Scrollbar(left_panel, command=self.list.yview)
         self.list.config(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         self.list.pack(side="left", fill="both", expand=True)
-        self.list.bind("<<ListboxSelect>>", lambda e: (self.preview(), self.remember_pick()))
+        self.list.bind("<<ListboxSelect>>", self.on_list_selection)
         self.list.bind("<Double-Button-1>", lambda e: self.present())
 
-        self.cv = tk.Canvas(right, width=384, height=216, highlightthickness=1, cursor="sizing")
-        self.cv.pack()
+        self.cv = tk.Canvas(right, height=216, highlightthickness=1, cursor="sizing")
+        self.cv.pack(fill="x", padx=6)
         self.cv.bind("<B1-Motion>", self.drag)
+        self.cv.bind("<Configure>", lambda e: self.preview())
         tk.Label(right, text="Drag on the preview to resize the text area", bg=ui.BG, fg=ui.MUTED).pack()
         form = tk.Frame(right, bg=ui.BG)
-        form.pack(fill="x", pady=6)
+        form.pack(fill="x", padx=8, pady=6)
         form.columnconfigure(1, weight=1)
+        form.columnconfigure(0, weight=0)
 
         def label(row, text):
             tk.Label(form, text=text, bg=ui.BG, fg=ui.FG).grid(row=row, column=0, sticky="w", padx=(0, 8))
@@ -347,14 +379,47 @@ class Library:
         align.set(self.style["align"].title())
         align.grid(row=8, column=1, sticky="ew", pady=2)
         align.bind("<<ComboboxSelected>>", lambda e: self.set_style("align", align.get().lower()))
+
+        # Background image/video tuning uses the same processing pipeline as the
+        # app's other presentation backgrounds (Pillow/FFmpeg worker thread).
+        bg_adjustments = tk.LabelFrame(right, text="Background Visual Adjustments",
+                                       bg=ui.BG, fg=ui.FG, padx=8, pady=6)
+        bg_adjustments.pack(fill="x", padx=2, pady=(10, 8))
+        self.bg_scales = {}
+        bg_specs = (
+            ("Brightness", "brightness", 0, 200, "100 = normal"),
+            ("Contrast", "contrast", 0, 200, "100 = normal"),
+            ("Saturation", "saturation", 0, 200, "100 = normal"),
+            ("Softness / Blur", "softness", 0, 100, "0 = sharp"),
+            ("Background opacity", "effect_opacity", 0, 100, "100 = full"),
+            ("Motion speed", "motion_speed", 25, 200, "100 = normal"),
+        )
+        for row, (caption, key, low, high, hint) in enumerate(bg_specs):
+            line = tk.Frame(bg_adjustments, bg=ui.BG)
+            line.grid(row=row, column=0, sticky="ew", pady=2)
+            line.columnconfigure(1, weight=1)
+            tk.Label(line, text=caption, bg=ui.BG, fg=ui.FG, width=19, anchor="w").grid(
+                row=0, column=0, sticky="w", padx=(0, 8))
+            scale = self.bg_scales[key] = tk.Scale(
+                line, from_=low, to=high, orient="horizontal", bg=ui.BG, fg=ui.FG,
+                highlightthickness=0, showvalue=True, resolution=1,
+                command=lambda value, k=key: self.set_style(k, int(float(value))))
+            scale.set(self.style.get(key, 100 if key != "softness" else 0))
+            scale.grid(row=0, column=1, sticky="ew")
+            tk.Label(line, text=hint, bg=ui.BG, fg=ui.MUTED, width=13, anchor="e").grid(
+                row=0, column=2, sticky="e")
+        bg_adjustments.columnconfigure(0, weight=1)
+
         win.update_idletasks()      # open big enough for everything, within the screen
-        width = min(max(1000, right.winfo_reqwidth() + 560), win.winfo_screenwidth() - 40)
-        height = min(max(620, right.winfo_reqheight() + 130), win.winfo_screenheight() - 100)
+        width = min(1180, win.winfo_screenwidth() - 40)
+        height = min(760, win.winfo_screenheight() - 100)
+        width, height = max(820, width), max(520, height)
         win.geometry(f"{width}x{height}+20+20")
-        win.minsize(min(width, right.winfo_reqwidth() + 340), min(height, 360))
+        win.minsize(760, 460)
         entry.focus_set()
         self.preview()
         self.restore()
+        win.after_idle(fit)
         if not hasattr(app, "scripture_libs"):
             app.scripture_libs = {}
         app.scripture_libs[mon.idx] = self
@@ -417,7 +482,12 @@ class Library:
     def fill_list(self):
         self.list.delete(0, "end")
         for name, b, c, n, text in self.results:
-            self.list.insert("end", f"{BOOKS[b]} {c + 1}:{n + 1} ({name})  {text}")
+            if name == "Custom":
+                item = self.custom_verses[n] if 0 <= n < len(self.custom_verses) else {}
+                ref = item.get("reference", "").strip() or "Custom verse"
+                self.list.insert("end", f"{ref} (Custom)  {text}")
+            else:
+                self.list.insert("end", f"{BOOKS[b]} {c + 1}:{n + 1} ({name})  {text}")
 
     def remember_pick(self):
         picked = [self.results[i][:4] for i in self.list.curselection()]
@@ -432,8 +502,17 @@ class Library:
             self.query.set(last.get("query", ""))
             version = last.get("version")
             self.version.set(version if version in self.bibles else "All versions")
-            self.run(save=False)
-            rows = [i for i, r in enumerate(self.results) if r[:4] in picked]
+            if picked and picked[0][0] == "Custom":
+                self.results = [("Custom", -1, -1, i, x["text"])
+                                for i, x in enumerate(self.custom_verses)]
+                self.fill_list()
+                rows = [i for i, r in enumerate(self.results) if r[:4] in picked]
+                if not rows:
+                    return
+                self.status.config(text=f"{len(self.custom_verses)} saved custom verses")
+            else:
+                self.run(save=False)
+                rows = [i for i, r in enumerate(self.results) if r[:4] in picked]
             if len(rows) != len(picked):
                 self.results = [(n, b, c, v, self.bibles[n][b][c][v]) for n, b, c, v in picked]
                 n, b, c, v = picked[0]
@@ -446,6 +525,7 @@ class Library:
                 self.list.selection_set(i)
             self.list.see(rows[0])
             self.preview()
+            self.on_list_selection()
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             pass        # nothing saved yet, or that version was removed
 
@@ -455,6 +535,14 @@ class Library:
         if not picked:
             return None
         name, b, c, v, text = picked[0]
+        if name == "Custom":
+            if len(picked) == 1:
+                item = self.custom_verses[v]
+                ref = item.get("reference", "").strip() or "Custom verse"
+                return [(text, ref)], 0
+            refs = [(self.custom_verses[p[3]].get("reference", "").strip() or "Custom verse")
+                    for p in picked]
+            return [("\n".join(p[4] for p in picked), f"{refs[0]} – {refs[-1]}")], 0
         if len(picked) == 1:
             verses = [(n, t) for n, t in enumerate(self.bibles[name][b][c]) if t]
             return ([(t, f"{BOOKS[b]} {c + 1}:{n + 1} ({name})") for n, t in verses],
@@ -469,7 +557,11 @@ class Library:
     def preview(self):
         chosen = self.slides()
         slide = chosen[0][chosen[1]] if chosen else ("Search for a verse", "")
-        draw(self.cv, slide, self.style, 384, 216)
+        w = max(1, self.cv.winfo_width())
+        h = max(1, int(w * 9 / 16))
+        if self.cv.winfo_height() > 1:
+            h = self.cv.winfo_height()
+        draw(self.cv, slide, self.style, w, h)
 
     def set_style(self, key, value):
         self.style[key] = value
@@ -489,10 +581,14 @@ class Library:
         self.show_media_name()
         for key, scale in self.scales.items():
             scale.set(self.style[key])
+        for key, scale in getattr(self, "bg_scales", {}).items():
+            scale.set(self.style.get(key, DEFAULT_STYLE.get(key, 100)))
         self.set_style("align", self.style["align"])     # saves and redraws
 
     def drag(self, e):      # the text area is centred, so the distance from the centre is half its size
-        for key, pos, total in (("width", e.x, 384), ("height", e.y, 216)):
+        total_w = max(1, self.cv.winfo_width())
+        total_h = max(1, self.cv.winfo_height())
+        for key, pos, total in (("width", e.x, total_w), ("height", e.y, total_h)):
             self.scales[key].set(round(abs(pos - total / 2) * 200 / total))
 
     def pick_color(self, key):
@@ -536,6 +632,152 @@ class Library:
             pick = parse_ref(chosen[0][i][1])
             if pick:
                 self.follow(pick)
+
+    def add_custom_verse(self, edit_index=None):
+        """Add or edit pasted scripture text without requiring an installed Bible version."""
+        ui = sys.modules[type(self.app).__module__]
+        dialog = tk.Toplevel(self.win)
+        editing = edit_index is not None
+        existing = self.custom_verses[edit_index] if editing else {}
+        dialog.title("Edit Bible Verse" if editing else "Add Bible Verse")
+        dialog.configure(bg=ui.BG)
+        dialog.transient(self.win)
+        dialog.grab_set()
+        screen_w, screen_h = dialog.winfo_screenwidth(), dialog.winfo_screenheight()
+        dialog_w = min(760, screen_w - 80)
+        dialog_h = min(640, screen_h - 100)
+        dialog.geometry(f"{dialog_w}x{dialog_h}")
+        dialog.minsize(min(560, screen_w - 40), min(460, screen_h - 40))
+        dialog.resizable(True, True)
+        dialog.columnconfigure(0, weight=1)
+        tk.Label(dialog, text="Reference / title", bg=ui.BG, fg=ui.FG).grid(
+            row=0, column=0, sticky="w", padx=14, pady=(14, 4))
+        reference = tk.Entry(dialog, bg=ui.INPUT, fg=ui.FG, insertbackground=ui.FG,
+                             relief="flat", font=(ui.UI_FONT, 11))
+        reference.grid(row=1, column=0, sticky="ew", padx=14, ipady=6)
+        reference.insert(0, existing.get("reference", "John 3:16"))
+
+        editor_label = tk.Label(dialog, text="Paste or type the Bible verse / passage",
+                                bg=ui.BG, fg=ui.FG)
+        editor_label.grid(row=2, column=0, sticky="nw", padx=14, pady=(12, 4))
+        editor = tk.Text(dialog, wrap="word", undo=True, bg=ui.INPUT, fg=ui.FG,
+                         insertbackground=ui.FG, relief="flat", font=(ui.UI_FONT, 11),
+                         padx=10, pady=10)
+        editor.grid(row=3, column=0, sticky="nsew", padx=14)
+        dialog.rowconfigure(3, weight=1)
+        if editing:
+            editor.insert("1.0", existing.get("text", ""))
+        editor.focus_set()
+
+        tools = tk.Frame(dialog, bg=ui.BG)
+        tools.grid(row=4, column=0, sticky="ew", padx=14, pady=10)
+        tk.Label(tools, text="Text case:", bg=ui.BG, fg=ui.MUTED).pack(side="left")
+
+        def change_case(mode):
+            value = editor.get("1.0", "end-1c")
+            editor.delete("1.0", "end")
+            editor.insert("1.0", value.upper() if mode == "upper" else value.lower())
+
+        self.app.btn(tools, "UPPERCASE", lambda: change_case("upper"), small=True).pack(side="left", padx=(8, 4))
+        self.app.btn(tools, "lowercase", lambda: change_case("lower"), small=True).pack(side="left", padx=4)
+
+        actions = tk.Frame(dialog, bg=ui.BG)
+        actions.grid(row=5, column=0, sticky="ew", padx=14, pady=(0, 14))
+
+        def save():
+            ref = reference.get().strip()
+            text = editor.get("1.0", "end-1c").strip()
+            if not text:
+                messagebox.showwarning("Add Bible Verse", "Please paste or type the verse text first.",
+                                       parent=dialog)
+                editor.focus_set()
+                return
+            item = {"reference": ref or "Custom verse", "text": text}
+            previous = list(self.custom_verses)
+            if editing:
+                self.custom_verses[edit_index] = item
+            else:
+                self.custom_verses.append(item)
+            try:
+                self._save_custom_verses()
+            except OSError as exc:
+                self.custom_verses = previous
+                messagebox.showerror("Could not save verse", str(exc), parent=dialog)
+                return
+            self.results = [("Custom", -1, -1, i, x["text"])
+                            for i, x in enumerate(self.custom_verses)]
+            self.query.set("")
+            self.version.set("All versions")
+            self.fill_list()
+            self.list.selection_clear(0, "end")
+            self.list.selection_set(len(self.results) - 1)
+            self.list.see(len(self.results) - 1)
+            self.status.config(text=f"{len(self.custom_verses)} saved custom verses")
+            self.preview()
+            self.remember_pick()
+            self.on_list_selection()
+            dialog.destroy()
+
+        self.app.btn(actions, "Cancel", dialog.destroy, small=True).pack(side="right", padx=(6, 0))
+        self.app.btn(actions, "Save Verse", save, primary=True).pack(side="right")
+
+    def on_list_selection(self, _event=None):
+        self.preview()
+        self.remember_pick()
+        selected = self.list.curselection()
+        is_custom = bool(selected) and all(
+            0 <= self.results[i][3] < len(self.custom_verses)
+            and self.results[i][0] == "Custom" for i in selected
+        )
+        self.edit_btn.config(state="normal" if is_custom and len(selected) == 1 else "disabled")
+        self.delete_btn.config(state="normal" if is_custom else "disabled")
+
+    def _save_custom_verses(self):
+        self.custom_file.parent.mkdir(parents=True, exist_ok=True)
+        self.custom_file.write_text(
+            json.dumps(self.custom_verses, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def edit_custom_verse(self):
+        selected = self.list.curselection()
+        if len(selected) != 1:
+            return
+        row = self.results[selected[0]]
+        if row[0] != "Custom" or not (0 <= row[3] < len(self.custom_verses)):
+            return
+        index = row[3]
+        item = self.custom_verses[index]
+        self.add_custom_verse(edit_index=index)
+
+    def delete_custom_verse(self):
+        selected = list(self.list.curselection())
+        indexes = sorted({self.results[i][3] for i in selected
+                          if self.results[i][0] == "Custom"
+                          and 0 <= self.results[i][3] < len(self.custom_verses)}, reverse=True)
+        if not indexes:
+            return
+        count = len(indexes)
+        prompt = ("Delete this saved custom verse?" if count == 1
+                  else f"Delete these {count} saved custom verses?")
+        if not messagebox.askyesno("Delete custom verse", prompt, parent=self.win):
+            return
+        previous = list(self.custom_verses)
+        for index in indexes:
+            del self.custom_verses[index]
+        try:
+            self._save_custom_verses()
+        except OSError as exc:
+            self.custom_verses = previous
+            messagebox.showerror("Could not delete verse", str(exc), parent=self.win)
+            return
+        self.results = [("Custom", -1, -1, i, x["text"])
+                        for i, x in enumerate(self.custom_verses)]
+        self.version.set("All versions")
+        self.fill_list()
+        self.status.config(text=f"{len(self.custom_verses)} saved custom verses")
+        self.preview()
+        self.edit_btn.config(state="disabled")
+        self.delete_btn.config(state="disabled")
 
     def import_version(self):
         path = filedialog.askopenfilename(parent=self.win, title="Import a Bible version",

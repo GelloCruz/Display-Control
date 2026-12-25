@@ -96,8 +96,11 @@ THEMES.update({
                          "#ffd400", "#ffd400", "#3b3318", on_accent="#14161a"),
     "contrast": _dark_theme("#000000", "#0d0d0d", "#000000", "#262626", "#404040", "#000000", "#8c8c8c",
                             "#ffd400", "#ffe45c", "#4d4000", on_accent="#000000"),
+    # neutral blacks and greys only, no blue tint
+    "black": _dark_theme("#0a0a0a", "#161616", "#101010", "#262626", "#363636", "#050505", "#303030",
+                         "#525252", "#e5e5e5", "#333333"),
 })
-THEME_CHOICES = (("dark", "Dark"), ("light", "Light"), ("system", "Match Windows"),
+THEME_CHOICES = (("dark", "Dark"), ("black", "True dark"), ("light", "Light"), ("system", "Match Windows"),
                  ("midnight", "Midnight blue"), ("purple", "Purple"), ("forest", "Forest green"),
                  ("crimson", "Crimson"), ("amber", "Classic amber"), ("contrast", "High contrast"))
 SCALE_CHOICES = ((90, "Small (90%)"), (100, "Normal (100%)"), (115, "Large (115%)"), (130, "Extra large (130%)"))

@@ -1,10 +1,15 @@
 """Camera & Live window (Qt): GPU preview, screen overlay, lyrics, audio, recording and Facebook Live."""
-import json, socket, subprocess, sys, threading, time
+import hashlib, json, socket, subprocess, sys, threading, time
 from string import Template
 from pathlib import Path
 import camera_live as cl
+import random
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QSpinBox
+from PySide6.QtWidgets import QInputDialog
 from audio_monitor import InputMonitor
-from PySide6.QtCore import Qt, QEvent, QSize, QRect, QRectF, QPointF, QSizeF, QSettings, QTimer, QUrl
+import mixer_view
+from PySide6.QtCore import Qt, QEvent, Signal, QObject, QSize, QRect, QRectF, QPointF, QSizeF, QSettings, QTimer, QUrl
 from PySide6.QtGui import (QColor, QPen, QBrush, QPainter, QImage, QFont, QPainterPath, QShortcut,
                            QKeySequence, QPixmap, QDesktopServices, QPalette)
 from PySide6.QtMultimedia import QCamera, QMediaCaptureSession, QMediaDevices, QScreenCapture, QWindowCapture, QVideoFrame
@@ -288,16 +293,25 @@ class Meter(QWidget):
     def __init__(self):
         super().__init__()
         self.levels = [-60.0, -60.0]
+        self.peaks = [-60.0, -60.0]
+        self.hold = -60.0
+        self.setToolTip("The number is the highest peak. Click to reset.")
         self.setMinimumSize(44, 70)
         self.setFixedWidth(44)
 
     def set_levels(self, levels):
         self.levels = list(levels)
+        self.peaks = [max(v, p - 0.6) for v, p in zip(self.levels, self.peaks)]
+        self.hold = max([self.hold, *self.levels])
+        self.update()
+
+    def mousePressEvent(self, _):
+        self.hold = -60.0
         self.update()
 
     def paintEvent(self, _):
         p = QPainter(self)
-        top, height = 6, self.height() - 12
+        top, height = 16, self.height() - 22
         y = lambda db: top + height * -max(-60, min(0, db)) / 60
         for x, level in zip((2, 11), self.levels):
             for low, high, dim, lit in ((-60, -20, "#1d5c25", "#3fd14f"), (-20, -9, "#6b5214", "#f2c230"),
@@ -306,10 +320,159 @@ class Meter(QWidget):
                 if level > low:
                     top_db = min(level, high)
                     p.fillRect(QRectF(x, y(top_db), 7, y(low) - y(top_db)), QColor(lit))
+        for x, peak in zip((2, 11), self.peaks):
+            if peak > -60:
+                p.fillRect(QRectF(x, y(peak), 7, 2), QColor("#ffffff"))
         p.setFont(QFont("Segoe UI", 7))
+        p.setPen(QColor("#ff4052" if self.hold >= -0.1 else C["MUTED"]))
+        p.drawText(QPointF(2, 10), f"{self.hold:.1f}" if self.hold > -60 else "-inf")
         p.setPen(QColor(C["MUTED"]))
         for db in range(0, -61, -6 if height >= 110 else -12 if height >= 60 else -30):
             p.drawText(QPointF(23, y(db) + 3), str(db))
+
+
+class FaderReset(QObject):
+    """Double-clicking a fader in the mixer window puts it back to 0 dB."""
+    def eventFilter(self, obj, event):
+        if (event.type() == QEvent.MouseButtonDblClick and isinstance(obj, QSlider)
+                and obj.orientation() == Qt.Vertical and obj.window() is self.parent() and obj.isEnabled()):
+            obj.setValue(0)
+            return True
+        return False
+
+
+class PresetRightClick(QObject):
+    """Right-clicking a saved preset in its dropdown list offers to delete it."""
+    def __init__(self, studio, box):
+        super().__init__(box)
+        self.studio, self.box = studio, box
+
+    def eventFilter(self, obj, event):
+        kinds = (QEvent.MouseButtonPress, QEvent.MouseButtonRelease)
+        if event.type() not in kinds or event.button() != Qt.RightButton:
+            return False
+        if event.type() == QEvent.MouseButtonRelease:
+            name = self.box.view().indexAt(event.position().toPoint()).data()
+            if name in self.studio.cfg.get("presets", {}):
+                menu = QMenu(self.box)
+                delete = menu.addAction(f"Delete {name}")
+                if menu.exec(event.globalPosition().toPoint()) == delete:
+                    self.box.hidePopup()
+                    self.studio.delete_preset(name)
+        return True                     # a right click never applies a preset
+
+
+class BetaTestDialog(QDialog):
+    """Pretend channels for practice. No sound, nothing saved, never sent to the stream."""
+
+    def __init__(self, parent, console, before):
+        super().__init__(parent)
+        self.console, self.before = console, before      # the Audio Mixer's row of strips
+        self.setWindowTitle("Beta test (simulated, not on air)")
+        self.resize(760, 460)
+        root, top = QVBoxLayout(self), QHBoxLayout()
+        self.strips, self.names = [], {}
+        top.addWidget(QLabel("Test channels"))
+        self.count = QSpinBox()
+        self.count.setRange(1, 24)
+        self.count.setValue(4)
+        self.count.valueChanged.connect(lambda _: self.switch.isChecked() and self.build())
+        top.addWidget(self.count)
+        self.switch = QPushButton("Turn on")
+        self.switch.setCheckable(True)
+        self.switch.toggled.connect(self.set_on)
+        top.addWidget(self.switch)
+        top.addStretch()
+        root.addLayout(top)
+        area, body = QScrollArea(), QWidget()
+        self.row = QHBoxLayout(body)
+        self.row.addStretch()
+        area.setWidget(body)
+        area.setWidgetResizable(True)
+        root.addWidget(area, 1)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.animate)
+
+    def set_on(self, on):
+        self.switch.setText("Turn off" if on else "Turn on")
+        if on:
+            self.build()
+            self.timer.start(80)
+        else:
+            self.timer.stop()
+            self.clear()
+            self.names = {}
+
+    def clear(self):
+        for strip in self.strips:
+            for view in strip["views"]:
+                view["panel"].setParent(None)
+                view["panel"].deleteLater()
+        self.strips = []
+
+    def make_view(self, number):
+        panel = QFrame(objectName="strip")
+        panel.setStyleSheet(themed(STRIP_STYLE))
+        panel.setFixedWidth(116)
+        column, middle = QVBoxLayout(panel), QHBoxLayout()
+        column.addWidget(QLabel("TEST", objectName="global", alignment=Qt.AlignCenter))
+        title = QLabel(self.names.get(number, f"Test {number}"), alignment=Qt.AlignCenter)
+        readout, fader, meter = QLabel("+0 dB", alignment=Qt.AlignCenter), QSlider(Qt.Vertical), Meter()
+        fader.setRange(-60, 12)
+        fader.valueChanged.connect(lambda v: readout.setText(f"{v:+d} dB"))
+        mute = QPushButton("M", objectName="mute")
+        mute.setCheckable(True)
+        rename = QPushButton("Rename")
+        rename.clicked.connect(lambda _=False: self.rename(number))
+        middle.addWidget(fader)
+        middle.addWidget(meter)
+        column.addWidget(title)
+        column.addWidget(readout)
+        column.addLayout(middle, 1)
+        column.addWidget(mute)
+        column.addWidget(rename)
+        return {"panel": panel, "title": title, "fader": fader, "mute": mute, "meter": meter}
+
+    def build(self):
+        self.clear()
+        for number in range(1, self.count.value() + 1):
+            here, there = self.make_view(number), self.make_view(number)
+            for one, other in ((here, there), (there, here)):   # both windows move together
+                one["fader"].valueChanged.connect(other["fader"].setValue)
+                one["mute"].toggled.connect(other["mute"].setChecked)
+            self.row.insertWidget(self.row.count() - 1, here["panel"])
+            self.console.insertWidget(self.console.indexOf(self.before), there["panel"])
+            self.strips.append({"views": (here, there)})
+
+    def rename(self, number):
+        views = self.strips[number - 1]["views"]
+        text, ok = QInputDialog.getText(self, "Rename", "Channel name:", text=views[0]["title"].text())
+        if ok:
+            self.names[number] = text.strip()[:18] or f"Test {number}"
+            for view in views:
+                view["title"].setText(self.names[number])
+
+    def snapshot(self):
+        return [{"name": v["title"].text(), "fader": v["fader"].value(), "mute": v["mute"].isChecked()}
+                for v in (strip["views"][0] for strip in self.strips)]
+
+    def restore(self, saved):
+        self.names = {i: c["name"] for i, c in enumerate(saved, 1)}
+        self.count.blockSignals(True)
+        self.count.setValue(len(saved))
+        self.count.blockSignals(False)
+        self.build()
+        for strip, channel in zip(self.strips, saved):
+            strip["views"][0]["fader"].setValue(channel["fader"])
+            strip["views"][0]["mute"].setChecked(channel["mute"])
+
+    def animate(self):
+        for strip in self.strips:
+            first = strip["views"][0]
+            db = -60 if first["mute"].isChecked() or first["fader"].value() <= -60 else (
+                -15 + first["fader"].value() + random.uniform(-6, 3))
+            for view in strip["views"]:
+                view["meter"].set_levels([max(-60, min(0, db))] * 2)
 
 
 class LoudChannel(cl.Channel):
@@ -333,15 +496,17 @@ def themed(text):
 
 
 STRIP_STYLE = """
-QFrame#strip { background: $PANEL; border: 1px solid $BORDER; border-radius: 8px; }
-QFrame#strip QLabel { color: $FG; }
-QFrame#strip QLabel#global { background: $ACCENT; color: $ON_ACCENT; font-weight: bold; }
-QFrame#strip QPushButton { background: $BTN; color: $FG; border-radius: 4px; padding: 4px; }
-QFrame#strip QPushButton:checked { background: #d32f2f; }
-QSlider::groove:vertical { width: 4px; background: $INPUT; border-radius: 2px; }
-QSlider::add-page:vertical { background: $ACCENT; border-radius: 2px; }
-QSlider::handle:vertical { background: $FG; border-top: 2px solid $MUTED; height: 28px; margin: 0 -9px; border-radius: 3px; }
-QSlider::handle:vertical:disabled { background: #6b6e76; }
+QFrame#strip { background: $CARD; border: 1px solid $BORDER; border-radius: 3px; }
+QFrame#strip QLabel { color: $FG; font-size: 11px; }
+QFrame#strip QLabel#global { background: $ACCENT; color: $ON_ACCENT; font-weight: bold; padding: 3px; }
+QFrame#strip QComboBox, QFrame#strip QSpinBox { background: $INPUT; color: $FG; border: 1px solid $BORDER; border-radius: 2px; padding: 2px; }
+QFrame#strip QPushButton { background: $BTN; color: $FG; border: 1px solid $BORDER; border-radius: 2px; padding: 4px 2px; font-weight: bold; }
+QFrame#strip QPushButton#mute:checked { background: #d94848; color: white; }
+QFrame#strip QPushButton#lowcut:checked { background: $ACCENT; color: $ON_ACCENT; }
+QFrame#strip QPushButton#solo:checked { background: #e8b92e; color: #15171b; }
+QFrame#strip QSlider::groove:vertical { width: 4px; background: $INPUT; border-radius: 2px; }
+QFrame#strip QSlider::handle:vertical { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #f2f4f7, stop:0.45 #b9bfc9, stop:0.5 #22252a, stop:0.55 #b9bfc9, stop:1 #7d848f); height: 34px; margin: 0 -10px; border: 1px solid #0c0d10; border-radius: 3px; }
+QFrame#strip QSlider::handle:vertical:disabled { background: #5d626b; }
 """
 
 
@@ -360,8 +525,146 @@ QComboBox, QLineEdit, QSpinBox, QListWidget { background: $INPUT; border: 1px so
 """
 
 
+class Knob(QWidget):
+    """A round dial. Drag up or down, or use the mouse wheel. Double-click resets."""
+    def __init__(self, title, value, default, changed):
+        super().__init__()
+        self.title, self.value, self.default, self.changed = title, value, default, changed
+        self.setFixedSize(92, 112)
+        self.setCursor(Qt.SizeVerCursor)
+        self.setToolTip("Drag up or down. Double-click to reset.")
+
+    def set(self, value):
+        self.value = max(0.0, min(1.0, value))
+        self.changed(self.value)
+        self.update()
+
+    def mousePressEvent(self, e):
+        self.last = e.position().y()
+
+    def mouseMoveEvent(self, e):
+        self.set(self.value + (self.last - e.position().y()) / 150)
+        self.last = e.position().y()
+
+    def wheelEvent(self, e):
+        self.set(self.value + e.angleDelta().y() / 2400)
+
+    def mouseDoubleClickEvent(self, _):
+        self.set(self.default)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QColor("#f2f2f2"))
+        p.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        p.drawText(QRectF(0, 0, 92, 18), Qt.AlignCenter, self.title)
+        p.drawText(QRectF(0, 94, 92, 18), Qt.AlignCenter, f"{round(self.value * 100)}")
+        p.setPen(QPen(QColor("#22a55a"), 3))                    # ring shows how far it is turned
+        p.drawArc(QRectF(12, 22, 68, 68), 225 * 16, int(-270 * 16 * self.value))
+        p.setPen(QPen(QColor("#000000"), 2))
+        p.setBrush(QColor("#1b1b1d"))
+        p.drawEllipse(QRectF(19, 29, 54, 54))
+        p.translate(46, 56)
+        p.rotate(-135 + 270 * self.value)
+        p.setPen(QPen(QColor("#ffffff"), 4, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(0, -10, 0, -23)
+
+
+class Pedals(QDialog):
+    """Effect and reverb of one channel, laid out as two pedals."""
+    # name of the two special knobs for each effect
+    SPECIAL = {"Echo": ("TIME", "REPEAT"), "Big hall echo": ("TIME", "REPEAT"),
+               "Voice delay": ("TIME", "REPEAT"), "Double voice": ("TIME", "REPEAT"),
+               "Deep voice": ("PITCH",), "Chipmunk": ("PITCH",), "Robot": ("METAL",),
+               "Telephone": ("THINNESS",), "Megaphone": ("DRIVE",),
+               "Worship delay": ("TIME", "REPEAT"), "Ambient swell": ("DECAY",), "Shimmer": ("DECAY", "SPARKLE"),
+               "Chorus": ("RATE", "DEPTH"), "Warm and bright": ("WARMTH", "AIR")}
+
+    def __init__(self, parent, studio, key, store, strip_box):
+        super().__init__(parent)
+        self.setWindowTitle("Voice knobs")
+        self.studio, self.key, self.store, self.strip_box = studio, key, store, strip_box
+        outer = QVBoxLayout(self)
+        self.row = QHBoxLayout()
+        outer.addLayout(self.row)
+        default = QPushButton("Default")
+        default.setToolTip("Put every knob back to its starting position (reverb goes off)")
+        default.setAutoDefault(False)
+        default.clicked.connect(lambda _=False: self.restore())
+        outer.addWidget(default, alignment=Qt.AlignRight)
+        self.build()
+
+    def restore(self):
+        """Keeps the chosen effect; resets its knobs and the reverb."""
+        for attr, value in cl.SOUND_DEFAULTS.items():
+            self.store(attr, value)
+        self.store("reverb", 0.0)
+        self.build()
+
+    def get(self, attr, default=0.0):
+        return float(self.studio.audio_processing_settings.get(self.key, {}).get(attr, default))
+
+    def pedal(self, title, choices, current, chosen, knobs, lit):
+        frame = QFrame(objectName="pedal")
+        frame.setStyleSheet("QFrame#pedal{background:#3a3d42;border:2px solid #6b7078;border-radius:14px}"
+                            "QLabel{color:white}QComboBox{background:#111;color:white;padding:5px}")
+        column = QVBoxLayout(frame)
+        head = QLabel(f"<span style='color:{'#ff4052' if lit else '#555'}'>●</span>  {title}")
+        head.setStyleSheet("font-size:22px;font-weight:700")
+        column.addWidget(head, alignment=Qt.AlignCenter)
+        box = QComboBox()
+        box.addItems(choices)
+        box.setCurrentIndex(current)
+        box.currentIndexChanged.connect(chosen)
+        column.addWidget(box)
+        line = QHBoxLayout()
+        for knob in knobs:
+            line.addWidget(knob)
+        column.addLayout(line)
+        column.addStretch()
+        self.row.addWidget(frame)
+
+    def knob(self, title, attr, low, high, default, start=None):
+        value = self.get(attr, cl.SOUND_DEFAULTS.get(attr, 0.0))
+        if attr == "fx_level" and value < 0:
+            value = start
+        norm = lambda v: (v - low) / (high - low)
+        return Knob(title, norm(value), norm(default), lambda x: self.store(attr, low + x * (high - low)))
+
+    def build(self):
+        while self.row.count():
+            self.row.takeAt(0).widget().deleteLater()
+        index = int(self.get("effect"))
+        name = cl.VOICE_EFFECTS[index]
+        knobs = []
+        if index:
+            repeat = name in cl.ADDED_EFFECTS
+            start = 0.5 if repeat else 1.0
+            knobs = [self.knob("LEVEL", "fx_level", 0, 1, start, start)]
+            knobs += [self.knob(t, f"fx_p{n}", 0, 1, 0.5) for n, t in enumerate(self.SPECIAL[name], 1)]
+            knobs += [self.knob("LOW", "fx_low", -12, 12, 0), self.knob("HIGH", "fx_high", -12, 12, 0)]
+
+        def choose(i):
+            self.strip_box.setCurrentIndex(i)               # also resets the knobs
+            QTimer.singleShot(0, self.build)
+        self.pedal("EFFECT", cl.VOICE_EFFECTS, index, choose, knobs, bool(index))
+
+        def room(i):
+            self.store("rv_type", i)
+        level = self.knob("E.LEVEL", "reverb", 0, 0.8, 0)
+        self.pedal("REVERB", cl.REVERB_TYPES, int(self.get("rv_type", 1)), room,
+                   [level, self.knob("TONE", "rv_tone", 0, 1, 0.8), self.knob("TIME", "rv_time", 0, 1, 0.5)],
+                   self.get("reverb") > 0)
+        QTimer.singleShot(0, self.adjustSize)
+
+
 class Switch(QCheckBox):
     """A check box drawn as an on/off switch."""
+    on_color = None                              # set to override the theme colour when on
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
     def sizeHint(self):
         return QSize(self.fontMetrics().horizontalAdvance(self.text()) + 52, 28)
 
@@ -375,10 +678,10 @@ class Switch(QCheckBox):
         p.drawText(self.rect().adjusted(0, 0, -44, 0), Qt.AlignVCenter | Qt.AlignLeft, self.text())
         x, y = self.width() - 38, (self.height() - 18) / 2
         p.setPen(QPen(QColor(C["ACCENT_TXT"]), 1) if self.hasFocus() else Qt.NoPen)
-        p.setBrush(QColor(C["ACCENT"] if self.isChecked() else C["BORDER"]))
+        p.setBrush(QColor((self.on_color or C["ACCENT"]) if self.isChecked() else C["BORDER"]))
         p.drawRoundedRect(QRectF(x, y, 36, 18), 9, 9)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(C["ON_ACCENT"] if self.isChecked() else "white"))
+        p.setBrush(QColor("white" if self.on_color or not self.isChecked() else C["ON_ACCENT"]))
         p.drawEllipse(QRectF(x + (20 if self.isChecked() else 2), y + 2, 14, 14))
 
 
@@ -404,6 +707,138 @@ class Thumb(QLabel):
         size = self.shot.size().scaled(self.size(), Qt.KeepAspectRatio)
         p.drawPixmap(QRect((self.width() - size.width()) // 2, (self.height() - size.height()) // 2,
                            size.width(), size.height()), self.shot)
+
+
+
+
+class AudioDeviceWatcher(QObject):
+    """Enumerates Windows audio endpoints off the UI thread and reports hot-plug changes."""
+    devices_found = Signal(object, object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._lock = threading.Lock()
+        self._running = False
+        self._last = None
+
+    def request_scan(self):
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+
+        def scan():
+            try:
+                try:
+                    microphones = cl.microphones()
+                except Exception:
+                    microphones = []
+                try:
+                    speakers = cl.speakers()
+                except Exception:
+                    speakers = []
+                result = (tuple(microphones), tuple(speakers))
+                if result != self._last:
+                    self._last = result
+                    self.devices_found.emit(list(microphones), list(speakers))
+            finally:
+                with self._lock:
+                    self._running = False
+
+        threading.Thread(target=scan, name="TanghalDeck-AudioDeviceScan", daemon=True).start()
+
+class AudioProcessingDialog(QDialog):
+    """Live per-source gate, EQ and compressor controls for the audio bus."""
+    def __init__(self, parent, channels, settings):
+        super().__init__(parent)
+        self.setWindowTitle("Audio Processing")
+        self.setMinimumWidth(430)
+        self.channels = channels
+        self.settings = settings
+        root = QVBoxLayout(self)
+        root.addWidget(QLabel("Choose an input, then adjust its processing. Changes are applied live."))
+        self.source = QComboBox()
+        for key, channel in self.channels().items():
+            label = getattr(channel, "name", "") or ("Desktop Audio" if key == "spk" else "Mic / Aux" if key == "mic" else str(key))
+            self.source.addItem(label, key)
+        root.addWidget(QLabel("Input channel"))
+        root.addWidget(self.source)
+        self.controls = {}
+        specs = [
+            ("Noise gate threshold", "gate_threshold_db", -60, -20, -60, " dB"),
+            ("Bass", "eq_bass_db", -12, 12, 0, " dB"),
+            ("Mid", "eq_mid_db", -12, 12, 0, " dB"),
+            ("Treble", "eq_treble_db", -12, 12, 0, " dB"),
+            ("Compressor threshold", "comp_threshold_db", -36, 0, 0, " dB"),
+            ("Compressor ratio", "comp_ratio", 1, 10, 1, ":1"),
+        ]
+        for title, attr, lo, hi, default, suffix in specs:
+            row = QVBoxLayout()
+            line = QHBoxLayout()
+            label = QLabel(title)
+            value = QLabel()
+            line.addWidget(label)
+            line.addStretch()
+            line.addWidget(value)
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(lo, hi)
+            slider.setValue(default)
+            row.addLayout(line)
+            row.addWidget(slider)
+            root.addLayout(row)
+            self.controls[attr] = (slider, value, suffix)
+            slider.valueChanged.connect(lambda v, a=attr: self.apply_value(a, v))
+        self.source.currentIndexChanged.connect(self.load_channel)
+        self.default_button = QPushButton("Default")
+        self.default_button.setToolTip("Turn off EQ, gate and compressor for this input")
+        self.default_button.clicked.connect(self.reset_channel)
+        root.addWidget(self.default_button)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        root.addWidget(close)
+        self.load_channel()
+
+    def reset_channel(self, *_):
+        for attr, (slider, _label, _suffix) in self.controls.items():
+            value = {"gate_threshold_db": -60, "comp_ratio": 1}.get(attr, 0)
+            slider.blockSignals(True)
+            slider.setValue(value)
+            slider.blockSignals(False)
+            self.apply_value(attr, value)
+
+    def load_channel(self, *_):
+        key = self.source.currentData()
+        channel = self.channels().get(key)
+        saved = self.settings.setdefault(key, {})
+        for attr, (slider, value, suffix) in self.controls.items():
+            current = getattr(channel, attr, None) if channel else None
+            if current is None:
+                current = saved.get(attr)
+            if current is None:
+                current = -60 if attr == "gate_threshold_db" else (1 if attr == "comp_ratio" else 0)
+            slider.blockSignals(True)
+            slider.setValue(int(round(float(current))))
+            slider.blockSignals(False)
+            self.show_value(attr, slider.value())
+
+    def show_value(self, attr, value):
+        slider, label, suffix = self.controls[attr]
+        if attr == "comp_ratio":
+            label.setText(f"{value}{suffix}")
+        elif attr == "gate_threshold_db" and value <= -60:
+            label.setText("Off")
+        elif attr == "comp_threshold_db" and value >= 0:
+            label.setText("Off")
+        else:
+            label.setText(f"{value:+d}{suffix}")
+
+    def apply_value(self, attr, value):
+        self.show_value(attr, value)
+        key = self.source.currentData()
+        self.settings.setdefault(key, {})[attr] = value
+        channel = self.channels().get(key)
+        if channel:
+            setattr(channel, attr, float(value))
 
 
 class Studio(Window):
@@ -442,26 +877,31 @@ class Studio(Window):
             outs = cl.speakers()
         except Exception:
             outs = []
+        # Keep the initial device snapshot on the Studio instance. build_docks()
+        # runs later and must not depend on the local `mics` variable.
+        self.available_audio_inputs = list(dict.fromkeys(mics))
+        self.available_audio_outputs = list(dict.fromkeys(outs))
         self.mixer = cl.Mixer()
+        self.audio_processing_settings = self.cfg.setdefault("audio_processing", {})
         self.meters = []
         left, strips = QVBoxLayout(), QHBoxLayout()
         row.removeWidget(self.view)
         row.insertLayout(0, left, 1)
         left.addWidget(self.view, 1)
         left.addLayout(strips)
-        self.pickers, self.faders = {}, {}
+        self.pickers, self.faders, self.extras = {}, {}, {}
         strips.setSpacing(2)
         self.strips_layout = strips
         for kind, title, names in (("spk", "Desktop Audio", outs), ("mic", "Mic/Aux", mics)):
             panel = QFrame(objectName="strip")
-            panel.setMinimumWidth(96)
-            panel.setMaximumWidth(104)
+            panel.setFixedWidth(116)
             panel.setStyleSheet(themed(STRIP_STYLE))
             column, middle = QVBoxLayout(panel), QHBoxLayout()
             column.setContentsMargins(3, 0, 3, 3)
             column.setSpacing(2)
             column.addWidget(QLabel("Global", objectName="global", alignment=Qt.AlignCenter))
-            column.addWidget(QLabel(title, alignment=Qt.AlignCenter))
+            head = QLabel(title, alignment=Qt.AlignCenter)
+            column.addWidget(head)
             box = self.pickers[kind] = QComboBox()
             box.addItems(["(off)"] + names)
             box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -471,9 +911,12 @@ class Studio(Window):
             readout, meter, fader = QLabel(alignment=Qt.AlignCenter), Meter(), QSlider(Qt.Vertical)
             fader.setRange(-60, 6)
             fader.setValue(int(float(self.cfg[kind + "db"])))
-            mute = QPushButton()
+            mute = QPushButton("M", objectName="mute")
             mute.setCheckable(True)
             mute.setChecked(bool(self.cfg[kind + "mute"]))
+            solo = QPushButton("S", objectName="solo")
+            solo.setCheckable(True)
+            solo.setToolTip("Listen in headphones only (the live sound does not change)")
             column.addWidget(box)
             column.addWidget(readout)
             middle.addStretch()
@@ -489,32 +932,51 @@ class Studio(Window):
                 column.addWidget(boost)
             else:
                 column.addSpacing(boost.sizeHint().height() + 2)
-            column.addWidget(mute)
+            keys = QHBoxLayout()
+            keys.addWidget(mute)
+            keys.addWidget(solo)
+            column.addLayout(keys)
+            fx = QPushButton("EQ / Dyn")
+            fx.clicked.connect(lambda _=False, k=kind: self.open_processing(k))
+            column.addWidget(fx)
+            self.add_extras(column, kind)
+            column.addWidget(self.preset_box(kind))
+            column.addWidget(self.new_preset_button(kind))
+            column.addWidget(self.rename_button(head, kind, title))
             strips.addWidget(panel)
             self.meters.append((kind, meter))
             self.faders[kind] = (fader, mute, boost)
-            def change(_=None, kind=kind, box=box, fader=fader, mute=mute, boost=boost, readout=readout):
+            def change(_=None, kind=kind, box=box, fader=fader, mute=mute, boost=boost, readout=readout, solo=solo):
                 old = self.mixer.channels.get(kind)
                 name = box.currentText()
                 name = "" if name == "(off)" else name
                 if not old or old.name != name or (name and not old.alive):
                     if old:
                         old.close()
-                    old = self.mixer.channels[kind] = LoudChannel(name, kind == "spk", self.errors)
+                    old = LoudChannel(name, kind == "spk", self.errors)
+                    self.mixer.set_channel(kind, old)
+                for attr, value in self.audio_processing_settings.get(kind, {}).items():
+                    if hasattr(old, attr):
+                        setattr(old, attr, float(value))
+                old.solo = solo.isChecked()
                 db = fader.value() + (boost.currentData() or 0)
                 on = kind != "mic" or self.cfg.get("pcvol", "1") == "1"
                 for widget in (fader, mute, boost):
                     widget.setEnabled(on)
                 old.gain = 1.0 if not on else 0.0 if mute.isChecked() or fader.value() <= -60 else 10 ** (db / 20)
                 readout.setText("-inf dB" if fader.value() <= -60 else f"{fader.value():+d} dB")
-                mute.setText("🔇" if mute.isChecked() else "🔊")
                 mute.setToolTip("Unmute" if mute.isChecked() else "Mute")
+            solo.toggled.connect(lambda value, kind=kind: setattr(self.mixer.channels[kind], "solo", bool(value))
+                                 if kind in self.mixer.channels else None)
+            # Remember the pick at once, or the device scan puts the old one back over "(off)".
+            box.activated.connect(lambda _=0, k="mic" if kind == "mic" else "speaker", box=box:
+                                  self.cfg.__setitem__(k, box.currentText()))
             for signal in (box.currentIndexChanged, fader.valueChanged, mute.toggled, boost.currentIndexChanged):
                 signal.connect(change)
             if names:
                 wanted = self.cfg["mic"] if kind == "mic" else self.cfg["speaker"]
                 box.setCurrentText(wanted if wanted in names else
-                                   ("(off)" if wanted in (cl.NO_MIC, cl.NO_SOUND) else names[0]))
+                                   ("(off)" if wanted in (cl.NO_MIC, cl.NO_SOUND, "(off)") else names[0]))
             change()
 
         try:
@@ -595,12 +1057,13 @@ class Studio(Window):
         self.key.setEchoMode(QLineEdit.Password)
         self.key.setPlaceholderText("Facebook stream key")
         self.keep = Switch("Record while live")
+        self.keep.on_color = "#22a55a"
         self.keep.setChecked(bool(self.cfg["keep"]))
         for widget in (self.server, self.key, self.keep):
             side.addWidget(widget)
         self.buttons = []
         for text, action in (("Go live on Facebook", lambda: self.start(True)),
-                             ("Record", lambda: self.start(False)), ("Stop", self.stop)):
+                             ("Record", lambda: self.start(False)), ("Stop", self.finish)):
             button = QPushButton(text)
             button.clicked.connect(action)
             side.addWidget(button)
@@ -616,10 +1079,66 @@ class Studio(Window):
         self.frames = QTimer(self, timeout=self.grab_frame, interval=33)
         self.frames.setTimerType(Qt.PreciseTimer)
         QTimer(self, timeout=self.tick, interval=60).start()
+        threading.Thread(target=video_encoder, daemon=True).start()
         self.set_layout(self.layout_box.currentText())
         self.set_camera(self.camera_box.currentIndex())
         self.screen_box.setCurrentText(self.store.value("screen", "(none)"))
         self.build_docks(side)
+        self.audio_device_watcher = AudioDeviceWatcher(self)
+        self.audio_device_watcher.devices_found.connect(self.apply_audio_devices)
+        self.audio_device_timer = QTimer(self, timeout=self.audio_device_watcher.request_scan, interval=5000)
+        self.audio_device_timer.start()
+        self.audio_device_watcher.request_scan()
+
+    def apply_audio_devices(self, microphones, speakers):
+        """Update endpoints without interrupting a running stream; keep the universal input picker current."""
+        self.available_audio_inputs = list(dict.fromkeys(microphones))
+        if hasattr(self, "add_input_device"):
+            current_add = self.add_input_device.currentText()
+            self.add_input_device.blockSignals(True)
+            self.add_input_device.clear()
+            self.add_input_device.addItems(self.available_audio_inputs)
+            self.add_input_device.setCurrentText(current_add)
+            self.add_input_device.blockSignals(False)
+        for kind, devices in (("mic", microphones), ("spk", speakers)):
+            box = self.pickers[kind]
+            current = box.currentText()
+            saved = self.cfg.get("mic" if kind == "mic" else "speaker", "")
+            follow_default = (kind == "spk" and saved != "(off)" and
+                              getattr(self, "follow_default_playback", None) is not None and
+                              self.follow_default_playback.isChecked())
+            # cl.speakers() deliberately returns the current Windows default endpoint first.
+            # When follow-default is enabled, select that endpoint even if the previously
+            # selected endpoint is still present (e.g. Speakers remains listed after
+            # Windows switches the default to Headphones). Changing the combo emits the
+            # existing channel callback, which closes and reopens only Desktop Audio.
+            wanted = (devices[0] if follow_default and devices else
+                      current if current in devices else saved if saved in devices else "(off)")
+            values = ["(off)"] + list(devices)
+            if [box.itemText(i) for i in range(box.count())] == values and current == wanted:
+                continue
+            box.blockSignals(True)
+            box.clear()
+            box.addItems(values)
+            box.setCurrentText(wanted)
+            box.blockSignals(False)
+            box.currentIndexChanged.emit(box.currentIndex())
+        self.status.setText("Audio devices detected automatically.")
+        if hasattr(self, "trim_panel") and microphones:
+            known = self.cfg.get("known_inputs")
+            if known is not None:
+                in_use = (self.pickers["mic"].currentText(), self.cfg.get("mic"))
+                for name in self.available_audio_inputs:
+                    if name not in known and name not in in_use:
+                        # added muted so nothing unexpected goes on air
+                        self.cfg.setdefault("universal_audio_settings", {}).setdefault(name, {})["muted"] = True
+                        self.add_universal_audio_input(name)
+                        self.status.setText(f"New input detected: {name}. Press M in the Mixer to unmute.")
+            self.cfg["known_inputs"] = sorted(set(known or []) | set(self.available_audio_inputs))
+        if hasattr(self, "trim_panel"):
+            for name in list(self.cfg.get("universal_audio_inputs", [])):
+                if name in self.available_audio_inputs:
+                    self.add_universal_audio_input(name, restore=True)
 
     def build_docks(self, side):
         """Move everything into panels that can be dragged, resized, floated and hidden."""
@@ -650,12 +1169,64 @@ class Studio(Window):
         host.tabifyDockWidget(controls, lyrics)        # drag a tab out to separate them
         controls.raise_()
         self.docks = [mixer, sources, controls, lyrics, screens]
-        self.strips_layout.setParent(None)
-        self.strips_layout.addStretch()
-        mixer_in.addLayout(self.strips_layout)
+        # Keep the old dock slot for saved-layout compatibility, but move the
+        # actual console into its own workstation window.
+        mixer.hide()
+        mixer.setFeatures(QDockWidget.NoDockWidgetFeatures)
+
+        self.mixer_window = QMainWindow(self, Qt.Window)
+        self.mixer_window.setWindowTitle("TanghalDeck · Audio Mixer")
+        self.mixer_window.setMinimumSize(820, 480)
+        self.mixer_window.resize(1180, 700)
+        mixer_root = QWidget()
+        mixer_root_layout = QVBoxLayout(mixer_root)
+        mixer_root_layout.setContentsMargins(10, 8, 10, 10)
+        mixer_root_layout.setSpacing(8)
+
+        mixer_header = QWidget(objectName="mixerHeader")
+        mixer_header_layout = QHBoxLayout(mixer_header)
+        mixer_header_layout.setContentsMargins(12, 8, 12, 8)
+        mixer_title = QLabel("AUDIO CONSOLE")
+        mixer_title.setStyleSheet("font-size:16px;font-weight:700;letter-spacing:1px")
+        mixer_subtitle = QLabel("Live input · channel processing · master output")
+        mixer_subtitle.setStyleSheet(themed("color:$MUTED"))
+        mixer_header_layout.addWidget(mixer_title)
+        mixer_title.hide()
+        mixer_header_layout.addSpacing(14)
+        mixer_subtitle.hide()
+        mixer_header_layout.addStretch()
+        self.mixer_status = QLabel("MASTER BUS · READY")
+        self.mixer_status.setStyleSheet("color:#72d69a;font-weight:600")
+        mixer_header_layout.addWidget(self.mixer_status)
+        mixer_header.setStyleSheet(themed("QWidget#mixerHeader{background:$PANEL;border:1px solid $BORDER;border-radius:7px}"))
+        mixer_root_layout.addWidget(mixer_header)
+
+        console_scroll = QScrollArea()
+        console_scroll.setWidgetResizable(True)
+        console_scroll.setFrameShape(QFrame.NoFrame)
+        console_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        console_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        console_body = QWidget()
         console = self.strips_layout
-        console.takeAt(console.count() - 1)                     # the stretch goes back at the end
-        console.setSpacing(4)
+        console.setParent(None)
+        console.setSpacing(5)
+        console.setContentsMargins(4, 4, 4, 4)
+        console_body.setLayout(console)
+        console_scroll.setWidget(console_body)
+        console_scroll.setStyleSheet(themed("QScrollArea{background:$BG;border:1px solid $BORDER;border-radius:7px}"))
+        mixer_root_layout.addWidget(console_scroll, 1)
+
+        utility_panel = QFrame()
+        utility_panel.setObjectName("mixerUtility")
+        utility_panel.setStyleSheet(themed("QFrame#mixerUtility{background:$PANEL;border:1px solid $BORDER;border-radius:7px}"))
+        utility_layout = QVBoxLayout(utility_panel)
+        utility_layout.setContentsMargins(8, 6, 8, 6)
+        utility_layout.setSpacing(8)
+        mixer_root_layout.addWidget(utility_panel)
+        self.mixer_window.setCentralWidget(mixer_root)
+        QApplication.instance().installEventFilter(FaderReset(self.mixer_window))
+        self.dynamic_audio_strips = {}
+        self.available_audio_inputs = list(getattr(self, "available_audio_inputs", []))
         self.trim_panel = QWidget()
         self.trim_panel.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
         self.trim_layout = QHBoxLayout(self.trim_panel)
@@ -669,6 +1240,7 @@ class Studio(Window):
             self.cfg["masterdb"] = str(db)
             readout.setText("off" if db <= -60 else f"{db:+d} dB")
         fader.valueChanged.connect(set_master)
+        self.master_fader = fader
         fader.setValue(int(self.cfg.get("masterdb") or 0))
         set_master(fader.value())
         middle = QHBoxLayout()
@@ -678,16 +1250,98 @@ class Studio(Window):
         column.addLayout(middle, 1)
         self.limit_light = QLabel("LIMIT", alignment=Qt.AlignCenter)
         column.addWidget(self.limit_light)
-        console.addWidget(master)
+        master.setFixedWidth(116)
         console.addWidget(self.trim_panel)
         self.trim_meters = []
-        options = QVBoxLayout()
-        console.insertLayout(0, options)              # first, so it is never scrolled out of view
+        options = QHBoxLayout()
         console.addStretch()
+        console.addWidget(master)
         self.monitor = InputMonitor(self, self.store)
         monitor_button = QPushButton("Input Monitor")
         monitor_button.clicked.connect(lambda: (self.monitor.show(), self.monitor.raise_()))
         options.addWidget(monitor_button)
+        self.audio_processing_settings = self.cfg.setdefault("audio_processing", {})
+        def open_processing(key=None):
+            dialog = AudioProcessingDialog(self, lambda: self.mixer.channels,
+                                           self.audio_processing_settings)
+            if isinstance(key, str):
+                dialog.source.setCurrentIndex(max(0, dialog.source.findData(key)))
+            dialog.exec()
+            # Persist settings using the same camera settings file as the rest
+            # of the mixer controls.
+            try:
+                (self.data / "camera_settings.json").write_text(
+                    json.dumps(self.cfg, indent=2), encoding="utf-8")
+            except Exception as exc:
+                self.errors.append(f"Could not save audio processing settings: {exc}")
+        processing_button = QPushButton("Audio Processing · EQ / Gate / Compressor")
+        processing_button.clicked.connect(lambda _=False: open_processing())
+        self.open_processing = open_processing
+        scenes = self.cfg.setdefault("scenes", {})
+        for old in ("1", "2", "3"):                 # scenes saved by the earlier version
+            if old in scenes:
+                scenes[f"Scene {old}"] = scenes.pop(old)
+        self.scene_box = QComboBox()
+        self.scene_box.setMinimumContentsLength(14)
+        self.scene_box.addItems(list(scenes))
+        mixer_header_layout.addWidget(self.scene_box)
+        self.scene_box.setToolTip("Choosing a scene applies it immediately")
+        self.scene_box.activated.connect(lambda i: self.recall_scene(self.scene_box.itemText(i)))
+        for text, action in (("Save", lambda: self.scene_box.currentText() and self.save_scene(self.scene_box.currentText())),
+                             ("New scene", self.new_scene), ("Delete", self.delete_scene)):
+            button = QPushButton(text)
+            button.clicked.connect(lambda _=False, run=action: run())
+            mixer_header_layout.addWidget(button)
+        auto = QCheckBox("Auto Level")
+        auto.setToolTip("Gently raises a quiet mix and lowers a loud one")
+        def set_auto(on):
+            self.mixer.auto = bool(on)
+            self.cfg["autolevel"] = bool(on)
+        auto.toggled.connect(set_auto)
+        auto.setChecked(bool(self.cfg.get("autolevel", False)))
+        mixer_header_layout.addWidget(auto)
+        default = QPushButton("Default")
+        default.setToolTip("Reset levels, pan, solo, EQ and dynamics")
+        default.clicked.connect(lambda _=False: self.confirm_default())
+        mixer_header_layout.addWidget(default)
+        beta = QPushButton("Beta test")
+        self.beta_dialog = None
+        def show_beta():
+            self.beta_dialog = self.beta_dialog or BetaTestDialog(self.mixer_window, self.strips_layout, self.trim_panel)
+            self.beta_dialog.show()
+            self.beta_dialog.raise_()
+        beta.clicked.connect(lambda _=False: show_beta())
+        mixer_header_layout.addWidget(beta)
+        clear = QPushButton("Clear solo")
+        clear.clicked.connect(lambda _=False: [c["solo"].setChecked(False) for c in self.scene_controls().values()])
+        mixer_header_layout.addWidget(clear)
+        self.phones_box = QComboBox()
+        self.phones_box.addItems(["(off)"] + self.available_audio_outputs)
+        self.phones_box.setMinimumContentsLength(12)
+        self.phones_box.setToolTip("Solo plays here. With no Solo, you hear the whole mix.")
+        self.phones_box.currentTextChanged.connect(self.set_phones)
+        mixer_header_layout.addWidget(QLabel("Headphones"))
+        mixer_header_layout.addWidget(self.phones_box)
+        self.phones_box.setCurrentText(self.cfg.get("headphones", "(off)"))
+        mute_all = QPushButton("Mute all")
+        mute_all.setToolTip("Silence the stream and recording (Ctrl+M)")
+        mute_all.setCheckable(True)
+        mute_all.setStyleSheet("QPushButton:checked{background:#d32f2f;color:white}")
+        mute_all.toggled.connect(lambda on: setattr(self.mixer, "mute_all", on))
+        mixer_header_layout.addWidget(mute_all)
+        hotkey = QShortcut(QKeySequence("Ctrl+M"), self.mixer_window, activated=mute_all.toggle)
+        hotkey.setContext(Qt.ApplicationShortcut)
+        mixer_view.install(self, mixer_header_layout, console)
+        options.addWidget(processing_button)
+        self.add_input_device = QComboBox()
+        self.add_input_device.setMinimumContentsLength(18)
+        self.add_input_device.addItems(self.available_audio_inputs)
+        self.add_input_device.setToolTip("Select a detected physical or virtual audio input")
+        add_input_button = QPushButton("＋ Add Input")
+        add_input_button.clicked.connect(lambda: self.add_universal_audio_input(self.add_input_device.currentText()))
+        options.addWidget(QLabel("Detected inputs"))
+        options.addWidget(self.add_input_device)
+        options.addWidget(add_input_button)
         self.retry_at, self.tries = 0.0, 0
         self.input_box, self.input_count = QComboBox(), None
         self.input_box.activated.connect(lambda _: self.cfg.update(micpick=self.input_box.currentData()))
@@ -700,6 +1354,8 @@ class Studio(Window):
         delay.valueChanged.connect(set_delay)
         delay.setValue(int(self.cfg.get("delay") or 0))
         pc = Switch("Adjust PC volume")
+        pc.on_color = "#22a55a"                      # green when on
+        pc.setMinimumWidth(pc.sizeHint().width())    # keeps the whole label visible
         pc.setChecked(self.cfg.get("pcvol", "1") == "1")
         self.trim_panel.setVisible(pc.isChecked())
         def set_pc(on):
@@ -709,10 +1365,29 @@ class Studio(Window):
             fader.valueChanged.emit(fader.value())      # applies the gain again
         pc.toggled.connect(set_pc)
         options.addWidget(pc)
+        options2 = QHBoxLayout()                     # second row, so nothing is squeezed
         for text, widget in (("Mic/Aux inputs to stream", self.input_box), ("Audio delay", delay)):
-            options.addWidget(QLabel(text))
-            options.addWidget(widget)
+            options2.addWidget(QLabel(text))
+            options2.addWidget(widget)
+        self.follow_default_playback = QCheckBox("Follow Windows default playback")
+        self.follow_default_playback.setToolTip(
+            "Automatically switch Desktop Audio loopback when Windows changes between speakers, headphones, or another default output.")
+        self.follow_default_playback.setChecked(bool(self.cfg.get("follow_default_playback", True)))
+        def set_follow_default_playback(enabled):
+            self.cfg["follow_default_playback"] = bool(enabled)
+            try:
+                (self.data / "camera_settings.json").write_text(
+                    json.dumps(self.cfg, indent=2), encoding="utf-8")
+            except Exception as exc:
+                self.errors.append(f"Could not save playback-follow setting: {exc}")
+            if hasattr(self, "audio_device_watcher"):
+                self.audio_device_watcher.request_scan()
+        self.follow_default_playback.toggled.connect(set_follow_default_playback)
+        options2.addWidget(self.follow_default_playback)
         options.addStretch()
+        options2.addStretch()
+        utility_layout.addLayout(options)
+        utility_layout.addLayout(options2)
 
         def move(item, target):
             if item.widget():
@@ -736,14 +1411,14 @@ class Studio(Window):
 
         panels = QPushButton("Customize window")
         menu = QMenu(panels)
-        for d in self.docks:
+        for d in self.docks[1:]:
             menu.addAction(d.toggleViewAction())
         menu.addSeparator()
         lock = menu.addAction("Lock panels")
         lock.setCheckable(True)
         def set_lock(on):
             free = QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetFloatable
-            for d in self.docks:
+            for d in self.docks[1:]:
                 d.setFeatures(QDockWidget.NoDockWidgetFeatures if on else free)
             self.store.setValue("locked", int(on))
         lock.toggled.connect(set_lock)
@@ -752,8 +1427,18 @@ class Studio(Window):
         panels.setMenu(menu)
         show_screens = QToolButton()
         show_screens.setDefaultAction(screens.toggleViewAction())
+        open_mixer = QPushButton("🎚  Mixer")
+        open_mixer.setToolTip("Open the separate audio mixer workstation")
+        open_mixer.setCursor(Qt.PointingHandCursor)
+        open_mixer.setStyleSheet("QPushButton{background:#315fbd;color:white;border:0;border-radius:5px;padding:7px 16px;font-weight:600}QPushButton:hover{background:#3d70d4}")
+        def show_mixer():
+            self.mixer_window.show()
+            self.mixer_window.raise_()
+            self.mixer_window.activateWindow()
+        open_mixer.clicked.connect(show_mixer)
+        self.open_mixer_button = open_mixer
         top = QHBoxLayout()
-        for button in (panels, show_screens):
+        for button in (panels, show_screens, open_mixer):
             button.setCursor(Qt.PointingHandCursor)
             top.addWidget(button)
         top.addStretch()
@@ -765,7 +1450,10 @@ class Studio(Window):
         self.default_state = host.saveState()
         if self.store.contains("docks_v2"):
             host.restoreState(self.store.value("docks_v2"))
+        mixer.hide()  # older saved layouts may have shown the former embedded mixer dock
         lock.setChecked(bool(int(self.store.value("locked", 0))))
+        if self.store.contains("mixer_geometry"):
+            self.mixer_window.restoreGeometry(self.store.value("mixer_geometry"))
 
     # ----- panels that follow their own size -----
     def make_responsive(self):
@@ -1052,8 +1740,12 @@ class Studio(Window):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(cl.FOLDER)))
 
     def refresh(self):
+        # Audio endpoints can be refreshed safely while streaming. Camera/display
+        # reconfiguration remains stop-only to avoid interrupting the live output.
+        if hasattr(self, "audio_device_watcher"):
+            self.audio_device_watcher.request_scan()
         if self.proc:
-            self.status.setText("Press Stop first.")
+            self.status.setText("Checking audio devices; video devices will refresh after Stop.")
             return
         def fill(box, items):
             old = box.currentText()
@@ -1071,12 +1763,8 @@ class Studio(Window):
         fill(self.screen_box, ["(none)"] + list(self.sources))
         self.set_screen(self.screen_box.currentIndex())
         fill(self.out, ["(none)"] + [x.name() for x in self.screens])
-        for kind, finder in (("mic", cl.microphones), ("spk", cl.speakers)):
-            try:
-                fill(self.pickers[kind], ["(off)"] + finder())
-                self.pickers[kind].currentIndexChanged.emit(self.pickers[kind].currentIndex())
-            except Exception as e:
-                self.status.setText(f"Audio devices: {e}")
+        if hasattr(self, "audio_device_watcher"):
+            self.audio_device_watcher.request_scan()
 
     def show_line(self, row):
         item = self.lines.item(row) if row >= 0 else None
@@ -1113,6 +1801,467 @@ class Studio(Window):
         self.latest = bytes(image.constBits())
         if self.output and self.output.isVisible():
             self.output.setPixmap(QPixmap.fromImage(image).scaled(self.output.size(), Qt.KeepAspectRatio))
+
+    def add_universal_audio_input(self, device_name, restore=False):
+        """Add one real Windows/WASAPI input endpoint as an independent stream channel."""
+        name = str(device_name or "").strip()
+        if not name:
+            return
+        if any(item.get("name", "").casefold() == name.casefold() for item in self.dynamic_audio_strips.values()):
+            if not restore:
+                self.status.setText(f"{name} is already in the mixer.")
+            return
+        legacy_mic = self.mixer.channels.get("mic")
+        if legacy_mic and legacy_mic.name.casefold() == name.casefold():
+            # Avoid capturing the same endpoint twice through the legacy Mic/Aux strip
+            # and the new independent channel strip.
+            self.pickers["mic"].setCurrentText("(off)")
+        key = "input:" + hashlib.sha1(name.casefold().encode("utf-8", "replace")).hexdigest()[:12]
+        if key in self.mixer.channels:
+            return
+        channel = LoudChannel(name, False, self.errors)
+        saved = self.cfg.setdefault("universal_audio_settings", {}).get(name, {})
+        processing = self.audio_processing_settings.get(key, {})
+        for attr, default in (("gain", 1.0), ("pan", 0.0), ("muted", False), ("solo", False),
+                              ("eq_bass_db", 0.0), ("eq_mid_db", 0.0), ("eq_treble_db", 0.0),
+                              ("gate_threshold_db", -60.0), ("comp_threshold_db", 0.0), ("comp_ratio", 1.0), ("highpass", 0.0), ("delay_ms", 0.0), ("reverb", 0.0), ("effect", 0.0), *cl.SOUND_DEFAULTS.items()):
+            try:
+                value = processing.get(attr, saved.get(attr, default))
+                setattr(channel, attr, type(default)(value))
+            except (TypeError, ValueError):
+                setattr(channel, attr, default)
+        self.mixer.set_channel(key, channel)
+
+        panel, column = self.make_strip(name[:18], ("#2f8f83", "#7a5bb5", "#b06a2c", "#4f7f3a")[len(self.dynamic_audio_strips) % 4])
+        panel.setFixedWidth(116)
+        panel.setToolTip(name)
+        device_label = QLabel(name, alignment=Qt.AlignCenter)
+        device_label.setWordWrap(True)
+        device_label.setToolTip(name)
+        column.addWidget(device_label)
+        pair = QComboBox()
+        pair.addItem("Stereo 1 + 2", (0, 1))
+        pair.setToolTip("Select an available stereo pair when the device exposes multiple channels")
+        pair.currentIndexChanged.connect(lambda _i, k=key, box=pair: setattr(self.mixer.channels[k], "pick", box.currentData()))
+        column.addWidget(pair)
+        readout = QLabel("0 dB", alignment=Qt.AlignCenter)
+        meter = Meter()
+        fader = QSlider(Qt.Vertical)
+        fader.setRange(-60, 12)
+        fader.setValue(int(round(20 * __import__("math").log10(max(1e-6, channel.gain)))) if channel.gain > 0 else -60)
+        pan_label = QLabel("C", alignment=Qt.AlignCenter)
+        pan = QSlider(Qt.Horizontal)
+        pan.setRange(-100, 100)
+        pan.setValue(int(channel.pan * 100))
+        mute = QPushButton("M", objectName="mute")
+        mute.setToolTip("Mute")
+        mute.setCheckable(True)
+        mute.setChecked(bool(channel.muted))
+        solo = QPushButton("S", objectName="solo")
+        solo.setToolTip("Solo")
+        solo.setCheckable(True)
+        solo.setChecked(bool(channel.solo))
+        remove = QPushButton("Remove")
+        def set_gain(db):
+            self.mixer.channels[key].gain = 0.0 if db <= -60 else 10 ** (db / 20)
+            readout.setText("off" if db <= -60 else f"{db:+d} dB")
+            self.cfg.setdefault("universal_audio_settings", {}).setdefault(name, {})["gain"] = self.mixer.channels[key].gain
+        def set_pan(value):
+            self.mixer.channels[key].pan = value / 100.0
+            pan_label.setText("L" + str(abs(value)) if value < 0 else "R" + str(value) if value > 0 else "C")
+            self.cfg.setdefault("universal_audio_settings", {}).setdefault(name, {})["pan"] = self.mixer.channels[key].pan
+        def set_mute(value):
+            self.mixer.channels[key].muted = bool(value)
+            self.cfg.setdefault("universal_audio_settings", {}).setdefault(name, {})["muted"] = bool(value)
+        def set_solo(value):
+            self.mixer.channels[key].solo = bool(value)
+            self.cfg.setdefault("universal_audio_settings", {}).setdefault(name, {})["solo"] = bool(value)
+        fader.valueChanged.connect(set_gain)
+        pan.valueChanged.connect(set_pan)
+        mute.toggled.connect(set_mute)
+        solo.toggled.connect(set_solo)
+        mid = QHBoxLayout()
+        mid.addWidget(fader)
+        mid.addWidget(meter)
+        column.addWidget(readout)
+        column.addLayout(mid, 1)
+        column.addWidget(pan_label)
+        column.addWidget(pan)
+        keys = QHBoxLayout()
+        keys.addWidget(mute)
+        keys.addWidget(solo)
+        column.addLayout(keys)
+        fx = QPushButton("EQ / Dyn")
+        fx.clicked.connect(lambda _=False, k=key: self.open_processing(k))
+        column.addWidget(fx)
+        self.add_extras(column, key)
+        amp = QComboBox()
+        amp.addItems(["Amp: off"] + list(cl.AMPS))
+        amp.setMinimumContentsLength(4)
+        amp.view().setMinimumWidth(170)
+        amp.setToolTip("Guitar / bass amp style. Use only when this input carries that instrument alone.")
+        def set_amp(text):
+            self.mixer.channels[key].amp = text if text in cl.AMPS else ""
+            amp.setToolTip(text)
+            self.cfg.setdefault("universal_audio_settings", {}).setdefault(name, {})["amp"] = text
+        amp.currentTextChanged.connect(set_amp)
+        amp.setCurrentText(saved.get("amp", "Amp: off"))
+        column.addWidget(amp)
+        column.addWidget(self.preset_box(name))
+        column.addWidget(self.new_preset_button(name))
+        column.addWidget(self.rename_button(column.itemAt(0).widget(), name, name[:18]))
+        column.addWidget(remove)
+        remove.clicked.connect(lambda _=False, k=key: self.remove_universal_audio_input(k))
+        self.strips_layout.insertWidget(self.strips_layout.indexOf(self.trim_panel), panel)
+        self.dynamic_audio_strips[key] = {"name": name, "channel": channel, "panel": panel, "meter": meter,
+                                          "pair": pair, "amp": amp, "fader": fader, "pan": pan, "mute": mute, "solo": solo}
+        wanted = self.cfg.setdefault("universal_audio_inputs", [])
+        if name not in wanted:
+            wanted.append(name)
+        self.status.setText(f"Added audio input: {name}. Check its meter before going live.")
+
+    def remove_universal_audio_input(self, key):
+        item = self.dynamic_audio_strips.pop(key, None)
+        if not item:
+            return
+        self.mixer.remove_channel(key)
+        self.extras.pop(key, None)
+        item["panel"].deleteLater()
+        self.cfg["universal_audio_inputs"] = [n for n in self.cfg.get("universal_audio_inputs", []) if n != item["name"]]
+
+    def update_universal_audio_strips(self):
+        for key, item in list(self.dynamic_audio_strips.items()):
+            ch = self.mixer.channels.get(key)
+            if not ch:
+                continue
+            item["meter"].set_levels(ch.levels)
+            ch.levels = [max(-60.0, value - 4.0) for value in ch.levels]
+            if ch.count > 2:
+                box = item["pair"]
+                existing = [box.itemData(i) for i in range(box.count())]
+                for left in range(0, ch.count - 1, 2):
+                    pair = (left, left + 1)
+                    if pair not in existing:
+                        box.addItem(f"Stereo {left + 1} + {left + 2}", pair)
+            elif ch.count == 1 and item["pair"].count() > 1:
+                item["pair"].setCurrentIndex(0)
+
+    def scene_controls(self):
+        found = {}
+        for kind, (fader, mute, _boost) in self.faders.items():
+            solo = fader.parentWidget().findChild(QPushButton, "solo")
+            found[kind] = {"fader": fader, "mute": mute, "solo": solo}
+        for item in self.dynamic_audio_strips.values():
+            found[item["name"]] = {k: item[k] for k in ("fader", "mute", "solo", "pan", "amp")}
+        return found
+
+    DSP = (*cl.SOUND_DEFAULTS, "eq_bass_db", "eq_mid_db", "eq_treble_db", "gate_threshold_db", "comp_threshold_db", "comp_ratio", "highpass", "delay_ms", "reverb", "effect")
+
+    def add_extras(self, column, key):
+        low = QPushButton("Low cut", objectName="lowcut")
+        low.setCheckable(True)
+        low.setChecked(bool(self.audio_processing_settings.get(key, {}).get("highpass")))
+        low.setToolTip("Removes rumble, handling noise and hum below about 90 Hz")
+        def set_low(on):
+            self.audio_processing_settings.setdefault(key, {})["highpass"] = float(on)
+            if key in self.mixer.channels:
+                self.mixer.channels[key].highpass = float(on)
+        low.toggled.connect(set_low)
+        clip = QPushButton("CLIP", objectName="clip")
+        clip.setToolTip("Turns red when this input is too loud. Click to clear.")
+        clip.clicked.connect(lambda _=False: setattr(self.mixer.channels[key], "clipped", False)
+                             if key in self.mixer.channels else None)
+        column.addWidget(low)
+        column.addWidget(clip)
+
+        def store(attr, value):
+            self.audio_processing_settings.setdefault(key, {})[attr] = float(value)
+            if key in self.mixer.channels:
+                setattr(self.mixer.channels[key], attr, float(value))
+        saved = self.audio_processing_settings.get(key, {})
+        delay = QSpinBox()
+        delay.setRange(0, 500)
+        delay.setSingleStep(10)
+        delay.setPrefix("Delay ")
+        delay.setSuffix(" ms")
+        delay.setValue(int(saved.get("delay_ms", 0)))
+        delay.valueChanged.connect(lambda ms: store("delay_ms", ms))
+        reverb = QComboBox()
+        for text, amount in (("Reverb: off", 0.0), ("Reverb: light", 0.15),
+                             ("Reverb: medium", 0.3), ("Reverb: heavy", 0.5)):
+            reverb.addItem(text, amount)
+        reverb.setMinimumContentsLength(4)
+        reverb.view().setMinimumWidth(150)
+        reverb.setCurrentIndex(max(0, reverb.findData(saved.get("reverb", 0.0))))
+        reverb.currentIndexChanged.connect(lambda _: store("reverb", reverb.currentData()))
+        column.addWidget(delay)
+        column.addWidget(reverb)
+        effect = QComboBox()
+        for index, text in enumerate(cl.VOICE_EFFECTS):
+            effect.addItem(text, float(index))
+        effect.setMinimumContentsLength(4)
+        effect.view().setMinimumWidth(160)
+        effect.setCurrentIndex(int(saved.get("effect", 0)))
+        def choose_effect(i):
+            store("effect", i)
+            for attr in ("fx_level", "fx_p1", "fx_p2", "fx_low", "fx_high"):
+                store(attr, cl.SOUND_DEFAULTS[attr])
+        effect.currentIndexChanged.connect(choose_effect)
+        column.addWidget(effect)
+        knobs = QPushButton("Knobs…")
+        knobs.setToolTip("Adjust the effect and reverb")
+
+        def open_knobs(_=False):
+            if getattr(self, "pedals", None):
+                self.pedals.close()
+            self.pedals = Pedals(self.mixer_window, self, key, store, effect)
+            self.pedals.show()
+        knobs.clicked.connect(open_knobs)
+        column.addWidget(knobs)
+        self.extras[key] = (low, clip, delay, reverb, effect)
+
+    def update_extras(self):
+        for key, (low, clip, delay, reverb, effect) in self.extras.items():
+            channel = self.mixer.channels.get(key)
+            if channel:
+                low.setChecked(bool(channel.highpass))          # follows scenes and Default
+                clip.setStyleSheet("background:#d32f2f;color:white" if channel.clipped else "")
+                if not delay.hasFocus():
+                    delay.setValue(int(channel.delay_ms))
+                nearest = min(range(reverb.count()), key=lambda i: abs(reverb.itemData(i) - channel.reverb))
+                for box, index in ((reverb, nearest), (effect, int(channel.effect))):
+                    box.blockSignals(True)                  # display only, never overwrite a knob
+                    box.setCurrentIndex(index)
+                    box.blockSignals(False)
+        desktop = self.mixer.channels.get("spk")
+        if self.mixer.phones and desktop and desktop.name == self.mixer.phones.name_:
+            self.phones_box.setCurrentIndex(0)                  # would echo into the stream
+            self.mixer_status.setText("Headphones off: that device is the Desktop Audio source.")
+
+    def set_phones(self, name):
+        if self.mixer.phones:
+            self.mixer.phones.alive = False
+            self.mixer.phones = None
+        desktop = self.mixer.channels.get("spk")
+        if name != "(off)" and desktop and desktop.name == name:
+            self.mixer_status.setText("Pick a different device than Desktop Audio, or it will echo.")
+            self.phones_box.setCurrentIndex(0)
+            return
+        self.cfg["headphones"] = name
+        if name != "(off)":
+            self.mixer.phones = cl.Headphones(name, self.errors)
+
+    def rename_button(self, head, key, default):
+        head.setText(self.cfg.get("labels", {}).get(key, default))
+        button = QPushButton("Rename")
+        button.clicked.connect(lambda _=False: self.rename_channel(head, key, default))
+        return button
+
+    def rename_channel(self, head, key, default):
+        text, ok = QInputDialog.getText(self.mixer_window, "Rename channel",
+                                        "Channel name (leave empty for the original):", text=head.text())
+        if not ok:
+            return
+        labels = self.cfg.setdefault("labels", {})
+        text = text.strip()[:18]
+        if text:
+            labels[key] = text
+        else:
+            labels.pop(key, None)
+        head.setText(text or default)
+        for preset, words in self.PRESET_WORDS:
+            if any(word in text.lower() for word in words):
+                self.apply_preset(key, preset)
+                break
+        try:
+            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+        except OSError as exc:
+            self.mixer_status.setText(f"Name not saved: {exc}")
+
+    def confirm_default(self):
+        answer = QMessageBox.question(self.mixer_window, "Default",
+                                      "Reset all levels and processing? This is heard immediately if you are live.")
+        if answer == QMessageBox.Yes:
+            self.reset_mixer()
+
+    def reset_mixer(self):
+        for controls in self.scene_controls().values():
+            controls["fader"].setValue(0)
+            controls["solo"].setChecked(False)
+            if "pan" in controls:
+                controls["pan"].setValue(0)
+                controls["amp"].setCurrentIndex(0)
+        self.master_fader.setValue(0)
+        boost = self.faders["mic"][2]
+        boost.setCurrentIndex(max(0, boost.findData(12)))
+        neutral = {a: -60.0 if a == "gate_threshold_db" else 1.0 if a == "comp_ratio" else 0.0 for a in self.DSP}
+        neutral.update(cl.SOUND_DEFAULTS)
+        for key, channel in self.mixer.channel_snapshot():
+            self.audio_processing_settings[key] = dict(neutral)
+            for attr, value in neutral.items():
+                setattr(channel, attr, value)
+        for box in self.mixer_window.findChildren(QCheckBox):
+            if box.text() == "Auto Level":
+                box.setChecked(False)
+        self.mixer_status.setText("Default settings restored")
+
+    # bass, mid, treble, gate, compressor threshold, ratio: gentle starting points
+    PRESETS = {"Vocal / Speech": (-3, 2, 2, -50, -18, 3), "Electric guitar": (-3, 1, 1, -60, -14, 2),
+               "Bass": (3, -2, -1, -60, -18, 4), "Keyboard": (-1, 0, 1, -60, -12, 2),
+               "Drums": (2, -2, 2, -60, -12, 3)}
+    PRESET_WORDS = (("Bass", ("bass",)), ("Electric guitar", ("guitar", "electric")),
+                    ("Keyboard", ("key", "piano")), ("Drums", ("drum",)),
+                    ("Vocal / Speech", ("vocal", "singer", "leader", "pastor", "preacher", "choir")))
+
+    def preset_box(self, key):
+        box = QComboBox(objectName="preset")
+        box.addItems(["Preset…"] + list(self.all_presets()))
+        box.setMinimumContentsLength(4)
+        box.view().setMinimumWidth(150)
+        box.activated.connect(lambda i: i and self.apply_preset(key, box.itemText(i)))
+        box.view().viewport().installEventFilter(PresetRightClick(self, box))
+        return box
+
+    def apply_preset(self, name, preset):
+        key = self.scene_keys().get(name, name)
+        channel = self.mixer.channels.get(key)
+        if not channel:
+            return
+        values = dict(zip(self.DSP, map(float, self.all_presets()[preset])))
+        self.audio_processing_settings[key] = values
+        for attr, value in values.items():
+            setattr(channel, attr, value)
+        self.mixer_status.setText(f"{preset} preset applied")
+
+    def all_presets(self):
+        return {**self.PRESETS, **self.cfg.get("presets", {})}
+
+    def new_preset_button(self, key):
+        button = QPushButton("＋ Preset")
+        button.setToolTip("Save this strip's EQ / gate / compressor as a new preset")
+        button.clicked.connect(lambda _=False: self.new_preset(key))
+        return button
+
+    def new_preset(self, key):
+        channel = self.mixer.channels.get(self.scene_keys().get(key, key))
+        if not channel:
+            self.mixer_status.setText("Choose an input first.")
+            return
+        text, ok = QInputDialog.getText(self.mixer_window, "New preset", "Preset name:")
+        name = text.strip()
+        if not ok or not name:
+            return
+        if name in self.PRESETS or name == "Preset…":
+            self.mixer_status.setText("That name is built in. Use another name.")
+            return
+        presets = self.cfg.setdefault("presets", {})
+        if name in presets and QMessageBox.question(self.mixer_window, "New preset", f"Replace {name}?") != QMessageBox.Yes:
+            return
+        presets[name] = [getattr(channel, attr) for attr in self.DSP]
+        for box in self.mixer_window.findChildren(QComboBox, "preset"):
+            if box.findText(name) < 0:
+                box.addItem(name)
+        try:
+            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            self.mixer_status.setText(f"Preset saved: {name}")
+        except OSError as exc:
+            self.mixer_status.setText(f"Preset not saved: {exc}")
+
+    def delete_preset(self, name):
+        if QMessageBox.question(self.mixer_window, "Delete preset", f"Delete {name}?") != QMessageBox.Yes:
+            return
+        self.cfg.get("presets", {}).pop(name, None)
+        for box in self.mixer_window.findChildren(QComboBox, "preset"):
+            index = box.findText(name)
+            if index >= 0:
+                if box.currentIndex() == index:
+                    box.setCurrentIndex(0)
+                box.removeItem(index)
+        try:
+            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            self.mixer_status.setText(f"Preset deleted: {name}")
+        except OSError as exc:
+            self.mixer_status.setText(f"Could not delete: {exc}")
+
+    def new_scene(self):
+        text, ok = QInputDialog.getText(self.mixer_window, "New scene", "Scene name (saves the current mix):")
+        name = text.strip()
+        if not ok or not name:
+            return
+        if self.scene_box.findText(name) < 0:
+            self.scene_box.addItem(name)
+        elif QMessageBox.question(self.mixer_window, "New scene", f"Replace {name}?") != QMessageBox.Yes:
+            return
+        self.scene_box.setCurrentText(name)
+        self.save_scene(name)
+
+    def delete_scene(self):
+        name = self.scene_box.currentText()
+        if not name or QMessageBox.question(self.mixer_window, "Delete", f"Delete {name}?") != QMessageBox.Yes:
+            return
+        self.cfg["scenes"].pop(name, None)
+        self.scene_box.removeItem(self.scene_box.currentIndex())
+        try:
+            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+        except OSError as exc:
+            self.mixer_status.setText(f"Could not delete: {exc}")
+
+    def scene_keys(self):
+        keys = {kind: kind for kind in self.faders}
+        keys.update({item["name"]: key for key, item in self.dynamic_audio_strips.items()})
+        return keys
+
+    def save_scene(self, slot):
+        scene = {name: {k: w.value() if isinstance(w, QSlider) else w.currentText() if isinstance(w, QComboBox) else w.isChecked()
+                        for k, w in c.items()}
+                 for name, c in self.scene_controls().items()}
+        for name, key in self.scene_keys().items():
+            channel = self.mixer.channels.get(key)
+            if channel and name in scene:
+                scene[name]["dsp"] = {a: getattr(channel, a) for a in self.DSP}
+        scene["_master"] = self.master_fader.value()
+        scene["_boost"] = self.faders["mic"][2].currentData()
+        beta = getattr(self, "beta_dialog", None)
+        if beta and beta.switch.isChecked():
+            scene["_beta"] = beta.snapshot()
+        elif "_beta" in self.cfg.get("scenes", {}).get(str(slot), {}):
+            scene["_beta"] = self.cfg["scenes"][str(slot)]["_beta"]   # keep while Beta test is off
+        self.cfg.setdefault("scenes", {})[str(slot)] = scene
+        try:
+            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            self.mixer_status.setText(f"Saved: {slot}")
+        except OSError as exc:
+            self.mixer_status.setText(f"{slot} not saved: {exc}")
+
+    def recall_scene(self, slot):
+        scene = self.cfg.get("scenes", {}).get(str(slot))
+        if not scene:
+            self.mixer_status.setText("Choose a scene, or press New scene.")
+            return
+        for name, controls in self.scene_controls().items():
+            for k, value in scene.get(name, {}).items():
+                if k == "dsp":
+                    continue
+                widget = controls[k]
+                if isinstance(widget, QComboBox):
+                    widget.setCurrentText(value)
+                else:
+                    widget.setValue(value) if isinstance(widget, QSlider) else widget.setChecked(value)
+        if "_master" in scene:
+            self.master_fader.setValue(scene["_master"])
+            boost = self.faders["mic"][2]
+            boost.setCurrentIndex(max(0, boost.findData(scene["_boost"])))
+        for name, key in self.scene_keys().items():
+            dsp = scene.get(name, {}).get("dsp")
+            channel = self.mixer.channels.get(key)
+            if dsp and channel:
+                self.audio_processing_settings[key] = dict(dsp)
+                for attr, value in dsp.items():
+                    setattr(channel, attr, value)
+        beta = getattr(self, "beta_dialog", None)
+        if beta and beta.switch.isChecked() and scene.get("_beta"):
+            beta.restore(scene["_beta"])
+        self.mixer_status.setText(f"Recalled: {slot}")
 
     def make_strip(self, title, color):
         panel = QFrame(objectName="strip")
@@ -1205,7 +2354,8 @@ class Studio(Window):
         self.note = f"Saved to {record}" if record else "Live ended."
         self.paint(self.buttons[2], "Stop")
         if record:
-            self.paint(self.buttons[1], "● Recording", True)
+            self.paint(self.buttons[1], "Starting…", True)
+        self.ready, self.finishing = False, False
         self.frames.start(1000 // int(self.cfg["stream_fps"]))
         self.open_output()
 
@@ -1224,6 +2374,17 @@ class Studio(Window):
         for line in proc.stderr:
             text = line.decode("utf-8", "replace").strip()
             self.errors.append(text.replace(key, "<key>") if key else text)
+
+    def finish(self):
+        """The Stop button: keep going for a moment so the last words are not cut off."""
+        if not (self.proc and self.ready):
+            return self.stop()
+        if self.finishing:
+            return
+        self.finishing = True
+        self.paint(self.buttons[2], "Finishing…", True)
+        wait = 1000 + int(self.mixer.delay * 1024 / 48)          # plus the Audio delay setting
+        QTimer.singleShot(wait, lambda proc=self.proc: self.proc is proc and self.stop())
 
     def stop(self):
         self.retry_at = 0.0                        # Stop also cancels a waiting reconnect
@@ -1268,6 +2429,44 @@ class Studio(Window):
             channel = self.mixer.channels.get(kind)
             if channel and channel.name and not channel.alive:
                 box.currentIndexChanged.emit(box.currentIndex())    # makes a new channel
+        for key, item in list(self.dynamic_audio_strips.items()):
+            channel = self.mixer.channels.get(key)
+            if channel and not channel.alive and item["name"] in getattr(self, "available_audio_inputs", []):
+                old = channel
+                replacement = LoudChannel(item["name"], False, self.errors)
+                for attr in ("amp", "gain", "pan", "muted", "solo", "eq_bass_db", "eq_mid_db", "eq_treble_db",
+                             "gate_threshold_db", "comp_threshold_db", "comp_ratio", "highpass", "delay_ms", "reverb", "effect", *cl.SOUND_DEFAULTS):
+                    setattr(replacement, attr, getattr(old, attr, getattr(replacement, attr)))
+                replacement.pick = old.pick
+                self.mixer.set_channel(key, replacement)
+                item["channel"] = replacement
+
+    def warn_disconnected(self):
+        here = getattr(self, "available_audio_inputs", [])
+        wanted = list(self.cfg.get("universal_audio_inputs", [])) + [self.cfg.get("mic", "")]
+        lost = {n for n in wanted if n and not n.startswith("(") and n not in here}
+        lost |= {c.name for _k, c in self.mixer.channel_snapshot() if c.name and not c.alive}
+        now = time.monotonic()
+        if not hasattr(self, "watch_start"):
+            self.watch_start = now
+        if self.mixer.limit < 0.8:                  # limiter is cutting about 2 dB or more
+            self.loud_until = now + 3
+        if lost:
+            state, text = "lost", "⚠ DISCONNECTED: " + ", ".join(sorted(lost))
+        elif now - max(self.mixer.heard, self.watch_start) > 10:
+            state, text = "silent", "⚠ NO SOUND for 10 seconds. Check the mixer, cable and MASTER fader."
+        elif now < getattr(self, "loud_until", 0):
+            state, text = "loud", "⚠ TOO LOUD. Lower the input or MASTER level."
+        else:
+            state, text = "ok", "Audio OK"
+        if (state, text) == getattr(self, "sound_state", ("ok", "Audio OK")):
+            return
+        self.sound_state = (state, text)
+        for label in (self.mixer_status, self.status):
+            label.setText(text)
+        color = {"lost": "#c62828", "silent": "#c62828", "loud": "#b26a00", "ok": "#1f7a45"}[state]
+        self.mixer_status.setStyleSheet(f"background:{color};color:white;font-weight:700;padding:5px")
+        self.open_mixer_button.setText("🎚  Mixer" if state == "ok" else "⚠  Mixer")
 
     def sound_problem(self):
         mic = self.mixer.channels.get("mic")
@@ -1289,7 +2488,10 @@ class Studio(Window):
                 meter.set_levels(channel.levels)
                 channel.levels = [max(-60, v - 4) for v in channel.levels]
         self.master.set_levels(self.mixer.levels)
+        self.update_universal_audio_strips()
+        self.update_extras()
         self.reconnect_sound()
+        self.warn_disconnected()
         mic = self.mixer.channels.get("mic")
         if mic and mic.count:
             if (mic.name, mic.count) != self.input_count:
@@ -1334,7 +2536,13 @@ class Studio(Window):
                     self.tries += 1
                     self.retry_at = time.monotonic() + 5 * self.tries
                     self.status.setText(f"Connection lost. Reconnecting, try {self.tries} of 5. Press Stop to cancel.")
+            elif not self.ready and self.mixer.sink is None:
+                self.status.setText("Starting… wait for Recording before you talk.")
             else:
+                if not self.ready:                          # FFmpeg now receives the sound
+                    self.ready, self.since = True, time.monotonic()
+                if self.note.startswith("Saved"):
+                    self.paint(self.buttons[1], f"● Recording {cl.clock(time.monotonic() - self.since)}", True)
                 self.status.setText(f"{self.mode} {cl.clock(time.monotonic() - self.since)}"
                                     + ("\nMic/Aux is OFF. Choose your microphone in the mixer."
                                        if self.pickers["mic"].currentText() == "(off)" else "")
@@ -1345,14 +2553,20 @@ class Studio(Window):
             e.ignore()
             return
         self.monitor.close()
+        if hasattr(self, "audio_device_timer"):
+            self.audio_device_timer.stop()
         self.stop()
         self.save()
         self.store.setValue("docks_v2", self.host.saveState())
+        if hasattr(self, "mixer_window"):
+            self.store.setValue("mixer_geometry", self.mixer_window.saveGeometry())
         if self.overlay.full:                       # keep the small position for next time
             self.overlay.full = False
             self.overlay.resize(self.small_box)
         self.mixer.alive = False
-        for channel in self.mixer.channels.values():
+        if self.mixer.phones:
+            self.mixer.phones.alive = False
+        for _key, channel in self.mixer.channel_snapshot():
             channel.close()
         super().closeEvent(e)
 
