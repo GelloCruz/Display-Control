@@ -1,3 +1,8 @@
+# 1.1.32
+
+### Audio Mixer
+- Fixed: a mixer split into several input strips is now detected.
+
 # 1.1.31
 
 ### Control window

@@ -377,7 +377,8 @@ def install(studio, header, strips):
         inputs = [(studio.pickers["mic"].currentText(), "mic")]
         inputs += [(item["device"], key) for key, item in studio.dynamic_audio_strips.items()]
         for device, key in inputs:
-            channel = studio.mixer.channels.get(key)
+            # Strips split from one device share its capture, which is what knows the number of inputs.
+            channel = studio.split_sources.get(device) or studio.mixer.channels.get(key)
             if not (channel and channel.alive and channel.count):
                 continue
             name = device.lower()
