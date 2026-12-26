@@ -8,6 +8,8 @@ Run it with start.bat, or:  python display_control.py
 """
 import copy
 import json
+import safe_store
+import recently_deleted
 import math
 import os
 import queue
@@ -26,11 +28,15 @@ import types
 import remote_access
 import scripture
 import ndi_output
+import remote_admin_ui
 import remote_client
 import lyrics_transfer
 import midi_control
 import stage_display
+import event_tools
 import dashboard_menu
+import performance
+import gpu_lyrics
 from collections import OrderedDict
 from pathlib import Path
 from tkinter import font as tkfont
@@ -104,12 +110,18 @@ THEMES.update({
     "black": _dark_theme("#0a0a0a", "#161616", "#101010", "#262626", "#363636", "#050505", "#303030",
                          "#525252", "#e5e5e5", "#333333"),
 })
-THEME_CHOICES = (("dark", "Dark"), ("black", "True dark"), ("light", "Light"), ("system", "Match Windows"),
-                 ("midnight", "Midnight blue"), ("purple", "Purple"), ("forest", "Forest green"),
-                 ("crimson", "Crimson"), ("amber", "Classic amber"), ("contrast", "High contrast"))
+THEMES["dark"] = dict(THEMES["black"])   # Dark is the true dark: blacks and greys, no blue
+THEME_CHOICES = (("dark", "Dark"), ("light", "Light"))
 SCALE_CHOICES = ((90, "Small (90%)"), (100, "Normal (100%)"), (115, "Large (115%)"), (130, "Extra large (130%)"))
 DEFAULT_UI_FONT = "Segoe UI"
 DEFAULT_DIGITS_FONT = "Impact"
+
+
+def theme_name(saved):
+    """'light' or 'dark' for any saved setting, including themes that are no longer offered."""
+    if saved == "system":
+        return system_theme()
+    return "light" if saved == "light" else "dark"
 
 
 def set_theme(name):
@@ -142,8 +154,7 @@ def mix(c1, c2, t):
 def apply_appearance(root, settings):
     """Theme, fonts and text size. Called once at start-up, before any widget is built."""
     global UI_FONT, DIGITS_FONT
-    name = settings.get("theme")
-    set_theme(system_theme() if name == "system" else name)
+    set_theme(theme_name(settings.get("theme")))
     try:
         families = set(tkfont.families(root))
     except Exception:
@@ -241,6 +252,7 @@ DEFAULT_SETTINGS = {
     "media_loop": False,
     "ppt_loop": False,
     "show_nav_panel": True,
+    "layout": "classic",            # or "console"
     "ppt_remote_layout": "presenter",
     "timer_sound": True,
     "timer_sound_file": "",
@@ -255,6 +267,10 @@ DEFAULT_SETTINGS = {
     "ui_font": DEFAULT_UI_FONT,
     "digits_font": DEFAULT_DIGITS_FONT,
     "text_scale": 100,
+    "performance_mode": "auto",
+    "performance_recommended": "",
+    "gpu_video": True,
+    "test_window": True,
 }
 
 
@@ -816,8 +832,10 @@ class MovingBackground:
         self._req = (0, 0, (100, 100, 100, 0, 100, "#000000"))
         self._done_req = None
         self._raw = None
+        self._source_fps = 0.0
         self._latest = None
         self.shade = False
+        self.metered = False         # True for the big screen's picture, see performance.py
         self._speed = 1.0
         self._lock = threading.Lock()
         self._last_request = time.time()
@@ -843,10 +861,20 @@ class MovingBackground:
             im = im.resize((w, h), RESAMPLE)
         return im
 
+    def _work_size(self):
+        """Size the background is prepared at: 720p when effects are on, at most 1080p otherwise."""
+        w, h, (bri, con, sat, soft, opa, _bg) = self._req
+        heavy = (bri, con, sat) != (100, 100, 100) or soft or opa < 100
+        limit = 1280 * 720 if heavy else 1920 * 1080
+        k = min(1.0, math.sqrt(limit / max(1, w * h)))
+        return max(2, round(w * k)), max(2, round(h * k)), k
+
     def _process(self, raw):
         w, h, (bri, con, sat, soft, opa, bg) = self._req
         if w < 2 or h < 2:
             return
+        full = (w, h)
+        w, h, k = self._work_size()
         scale = max(w / raw.width, h / raw.height)
         adjust = (bri, con, sat) != (100, 100, 100)
         early = adjust and scale > 1.0          # adjust before enlarging: far fewer pixels to work on
@@ -860,7 +888,7 @@ class MovingBackground:
         if adjust and not early:
             im = fast_adjust(im, bri / 100.0, con / 100.0, sat / 100.0)
         if soft:
-            im = im.filter(ImageFilter.GaussianBlur(radius=max(0.0, soft / 25.0)))
+            im = im.filter(ImageFilter.GaussianBlur(radius=max(0.0, soft / 25.0) * k))
         opacity = max(0.0, min(1.0, opa / 100.0))
         if opacity < 1.0:
             im = Image.blend(Image.new("RGB", im.size, bg), im, opacity)
@@ -869,6 +897,8 @@ class MovingBackground:
             if im is raw:
                 im = im.copy()
             im.paste(im.crop(box).point(SHADE_LUT), box)
+        if im.size != full:
+            im = im.resize(full, RESAMPLE)
         with self._lock:
             self._latest = im
         self._done_req = self._req
@@ -926,9 +956,9 @@ class MovingBackground:
         behavior in _process(). If metadata or scaling is unavailable, keep the old path.
         """
         try:
-            w, h = self._req[:2]
-            if w < 2 or h < 2:
+            if min(self._req[:2]) < 2:
                 return
+            w, h = self._work_size()[:2]
             if getattr(self, "_decode_request_size", None) == (w, h):
                 return
             meta = player.get_metadata() or {}
@@ -949,7 +979,7 @@ class MovingBackground:
             self._decode_request_size = (w, h)
         except Exception as exc:
             # Scaling is an optimization, never a reason to stop playback.
-            self._decode_request_size = (self._req[:2])
+            self._decode_request_size = self._work_size()[:2]
             print("FFmpeg output scaling unavailable:", exc)
 
     def _open_video(self, speed):
@@ -980,7 +1010,7 @@ class MovingBackground:
         player = self._open_video(speed)
         fine_timer(True)
         prev, prev_t, tail, fade_from = None, 0.0, None, 0.0
-        shown_at = 0.0
+        next_t, made_t = None, None
         try:
             last_new = time.time()
             changed_at = None
@@ -1020,15 +1050,23 @@ class MovingBackground:
                 due = time.time() + wait
                 # 50 and 60 FPS videos: show every other picture. Drawing all of them full screen
                 # costs twice as much and slows the display, the preview and the recording.
-                if self._raw is not None and due - shown_at < 0.030:
+                # Keep to the mode's picture rate, counted in the video's own time stamps, so that a few
+                # milliseconds of timer jitter never throw a picture away.
+                if next_t is not None and next_t - 1.0 < t < next_t - 0.005:
                     if wait and self._stop.wait(min(wait, 0.5)):
                         return
                     continue
-                shown_at = due
+                gap = 1.0 / performance.get("fps")
+                next_t = next_t + gap if next_t is not None and abs(t - next_t) < gap else t + gap
+                if not self._source_fps:
+                    rate = (player.get_metadata() or {}).get("frame_rate") or (0, 0)
+                    self._source_fps = rate[0] / rate[1] if rate[1] else 0.0
                 if prev is not None and t < prev_t - 0.5:   # it went back to the start: cross-fade
                     tail, fade_from = prev, time.time()
                 prev, prev_t = raw, t
-                if tail is not None:
+                if not performance.get("blend"):
+                    tail = None
+                if tail is not None and raw.width * raw.height <= 1280 * 720 * 1.2:
                     a = (time.time() - fade_from) / LOOP_FADE
                     if a < 1.0 and tail.size == raw.size:
                         raw = Image.blend(tail, raw, max(0.0, a))
@@ -1038,8 +1076,8 @@ class MovingBackground:
                 # pictures so the motion stays at about 30 per second.
                 shown, start = self._raw, time.time()
                 span = due - start
-                steps = round(span / 0.033)
-                if steps > 1 and shown is not None and shown.size == raw.size:
+                steps = round(span / 0.033) if performance.get("blend") else 0
+                if steps > 1 and shown is not None and shown.size == raw.size and raw.width * raw.height <= 1280 * 720 * 1.2:
                     for i in range(1, steps):
                         self._publish(Image.blend(shown, raw, i / steps))
                         pause = start + span * i / steps - time.time()
@@ -1049,6 +1087,10 @@ class MovingBackground:
                     if left > 0 and self._stop.wait(left):
                         return
                 self._publish(raw)
+                if self.metered:
+                    moved = t - made_t if made_t is not None and 0 < t - made_t < 1.0 else 0.0
+                    performance.published(moved, self._source_fps * speed)
+                made_t = t
                 left = due - time.time()   # the time used to prepare the picture is not added on top
                 if left > 0 and self._stop.wait(min(left, 0.5)):
                     return
@@ -1092,6 +1134,7 @@ def draw_moving_background(owner, cv, cfg, w, h, bg, photo_attr, shade=False, bo
         adj = (num("brightness", 100), num("contrast", 100), num("saturation", 100),
                num("softness", 0), num("effect_opacity", 100), bg)
         src.shade = shade
+        src.metered = photo_attr == "lyrics_bg_media_photo" and getattr(owner, "gpu", None) is None
         im = src.frame(w, h, adj, num("motion_speed", 100) / 100.0)
     if cv.cget("bg") != bg:
         cv.configure(bg=bg)
@@ -1103,7 +1146,11 @@ def draw_moving_background(owner, cv, cfg, w, h, bg, photo_attr, shade=False, bo
             setattr(owner, photo_attr, photo)
             cv.delete("movingbg")
         elif getattr(owner, photo_attr + "_src", None) is not im:
+            began = time.perf_counter()
             photo.paste(im)
+            if photo_attr == "lyrics_bg_media_photo":
+                # runs after Tk has really drawn the picture, so the time includes the drawing
+                cv.after_idle(lambda: performance.shown((time.perf_counter() - began) * 1000))
         setattr(owner, photo_attr + "_src", im)
         if not cv.find_withtag("movingbg"):
             cv.create_image(0, 0, image=photo, anchor="nw", tags="movingbg")
@@ -1159,7 +1206,7 @@ class Settings:
 
     def load(self):
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = safe_store.read_json(self.path)
         except Exception:
             return
         if not isinstance(raw, dict):
@@ -1175,7 +1222,7 @@ class Settings:
     def save(self):
         """Returns None on success, otherwise an error message."""
         try:
-            self.path.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+            safe_store.write_text(self.path, json.dumps(self.data, indent=2, ensure_ascii=False))
             return None
         except Exception as e:
             return str(e)
@@ -1662,19 +1709,25 @@ def grab_hidden_window(hwnd, w, h):
                                                  ctypes.c_void_p, wt.UINT]),
                 (gdi32.DeleteObject, wt.BOOL, [wt.HGDIOBJ]), (gdi32.DeleteDC, wt.BOOL, [wt.HDC])):
             fn.restype, fn.argtypes = res, args
+        user32.GetClientRect.restype, user32.GetClientRect.argtypes = wt.BOOL, [wt.HWND, ctypes.POINTER(wt.RECT)]
+        rect = wt.RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(rect)) or rect.right < 2 or rect.bottom < 2:
+            return None
+        want, w, h = (w, h), rect.right, rect.bottom
         screen = user32.GetDC(None)
         dc = gdi32.CreateCompatibleDC(screen)
         bmp = gdi32.CreateCompatibleBitmap(screen, w, h)
         old = gdi32.SelectObject(dc, bmp)
         try:
-            ok = user32.PrintWindow(hwnd, dc, 2)   # 2 = PW_RENDERFULLCONTENT
+            ok = user32.PrintWindow(hwnd, dc, 3)   # PW_CLIENTONLY | PW_RENDERFULLCONTENT
             gdi32.SelectObject(dc, old)
             # BITMAPINFOHEADER: 32 bit, negative height = top row first
             head = ctypes.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0), 44)
             buf = ctypes.create_string_buffer(w * h * 4)
             if not ok or not gdi32.GetDIBits(dc, bmp, 0, h, buf, head, 0):
                 return None
-            return Image.frombuffer("RGB", (w, h), buf.raw, "raw", "BGRX", 0, 1)
+            shot = Image.frombuffer("RGB", (w, h), buf.raw, "raw", "BGRX", 0, 1)
+            return shot if shot.size == want else shot.resize(want, Image.Resampling.BILINEAR)
         finally:
             gdi32.DeleteObject(bmp)
             gdi32.DeleteDC(dc)
@@ -2216,7 +2269,7 @@ class DisplayWindow:
         else:
             w.configure(bg="black", cursor="none")
             w.overrideredirect(True)
-            geo = f"{mon.w}x{mon.h}{mon.left:+d}{mon.top:+d}"
+            geo = f"{mon.w}x{mon.h}+{mon.left}+{mon.top}"
             w.geometry(geo)
             w.attributes("-topmost", True)
             w.update_idletasks()
@@ -2226,6 +2279,7 @@ class DisplayWindow:
         self.lyrics_photo = None
         self.lyrics_items = []
         self.lyrics_tick = None
+        self.gpu = None
         if mode in ("mirror", "media"):
             self.label.place(x=0, y=0, relwidth=1, relheight=1)
         elif mode == "lyrics":
@@ -2300,12 +2354,44 @@ class DisplayWindow:
         self.draw_lyrics()
         self.animate_lyrics()
 
+    def draw_on_gpu(self, cfg, height):
+        """Hands a video background to the graphics card. False = Tk has to draw this itself."""
+        if self.gpu is not None and self.gpu.user_closed:       # the X on the test window
+            self.app.settings.set("test_window", False)
+            self.app.settings.save()
+            self.gpu.close()
+            self.gpu, self._still = None, None
+        if not gpu_lyrics.wanted(self.app, self.mon, cfg):
+            if self.gpu is not None:
+                self.gpu.close()
+                self.gpu, self._still = None, None
+            return False
+        view = bool(self.mon.virtual and self.app.settings.get("test_window"))
+        if self.gpu is not None and self.gpu.window != view:     # the test window was turned on or off
+            self.gpu.close()
+            self.gpu, self._still = None, None
+        if self.gpu is None:
+            self.gpu = gpu_lyrics.Player(self.mon, view)
+        pages = self.arg.get("pages", [])
+        page = pages[self.lyrics_page] if pages else ""
+        state = gpu_lyrics.state_for(cfg, page, self.mon.h)
+        state["black"] = bool(getattr(self.app, "blackout", False))     # this window stays on top: black itself
+        if not self.gpu.update(state):
+            return False
+        if getattr(self, "_moving_bg", None) is not None:     # Tk's own player is not needed any more
+            self._moving_bg.stop()
+            self._moving_bg = None
+        self._still = None
+        return True
+
     def draw_lyrics(self):
         if not self.lyrics_canvas or not self.exists():
             return
         cv = self.lyrics_canvas
         w, h = max(1, cv.winfo_width()), max(1, cv.winfo_height())
         cfg = self.arg.get("style", {})
+        if self.draw_on_gpu(cfg, h):
+            return
         bg = cfg.get("background", "#081326")
         image_path = cfg.get("image", "")
         # Over a video, lyrics that are standing still are left alone: only the picture is repainted.
@@ -2642,9 +2728,16 @@ class DisplayWindow:
         # Over a video, look for a new picture often; 60 FPS for text transitions; 30 FPS for the
         # built-in effects, which redraw everything. The minimum wait keeps clicks and keys responsive
         # when one frame takes longer than its time slot.
-        busy = getattr(self, "_lyrics_transition", None) is not None or getattr(self, "_still", None) is not None
+        moving_words = getattr(self, "_lyrics_transition", None) is not None
         elapsed_ms = (time.time() - began) * 1000.0
-        wait = max(8, int((16.667 if busy else 33.333) - elapsed_ms))
+        if self.gpu is not None and self.gpu.ready:
+            wait = 200 if self.mon.virtual else 40
+        elif self.mon.virtual and not self.app.settings.get("test_window"):
+            wait = 200       # hidden and nobody watching it full size: draw only for the small preview
+        elif getattr(self, "_still", None) is not None:
+            wait = 6        # only the video changes: looking is nearly free, showing late looks like judder
+        else:
+            wait = max(8, int((16.667 if moving_words else 33.333) - elapsed_ms))
         self.lyrics_tick = self.win.after(wait, self.animate_lyrics)
 
     def refresh_lyrics(self):
@@ -2736,6 +2829,9 @@ class DisplayWindow:
         if self.player:
             self.player.close()
             self.player = None
+        if self.gpu is not None:
+            self.gpu.close()
+            self.gpu = None
         try:
             self.win.destroy()
         except Exception:
@@ -2955,6 +3051,15 @@ class PptController(threading.Thread):
                 self._com(lambda: show.View.Next())
             elif kind == "prev":
                 self._com(lambda: show.View.Previous())
+            elif kind in ("hush", "unhush"):            # emergency black: video and sound on the slide
+                shapes = show.View.Slide.Shapes
+                for i in range(1, shapes.Count + 1):
+                    if shapes(i).Type == 16:                 # media
+                        player = show.View.Player(shapes(i).Id)
+                        if kind == "unhush":
+                            player.Play()
+                        elif player.State == 0:              # playing
+                            player.Pause()
             elif kind == "goto":
                 n = max(1, min(self.count, int(cmd[1])))
                 self._com(lambda: show.View.GotoSlide(n))
@@ -3145,8 +3250,10 @@ class PreviewWorker(threading.Thread):
                 last[idx] = time.time()
                 continue
             if m.virtual:
+                began = time.time()
                 frame = self.app.test_frame(m)
-                last[idx] = time.time()
+                cost = time.time() - began
+                last[idx] = time.time() + 3 * cost      # a slow copy must not stall the video
             else:
                 shot = sct.grab({"left": m.left, "top": m.top, "width": m.w, "height": m.h})
                 last[idx] = time.time()
@@ -3223,8 +3330,11 @@ class App:
         self.root.title("Tanghal Deck")
         self.settings = Settings(SETTINGS_FILE)
         apply_appearance(self.root, self.settings)
+        performance.set_mode(self.settings.get("performance_mode"), self.settings.get("performance_recommended"))
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         self.root.geometry(f"{min(1100, sw - 80)}x{min(780, sh - 120)}+40+30")
+        if os.name == "nt" and self.console():
+            self.root.after(0, self.root.state, "zoomed")   # the console needs the whole screen
         self.root.minsize(min(360, sw), min(480, sh - 80))
         self.maximize(self.root)
         self.root.bind("<F11>", lambda e: self.root.attributes("-fullscreen", not self.root.attributes("-fullscreen")))
@@ -3234,7 +3344,7 @@ class App:
         self.mons = [Mon(i + 1, m) for i, m in enumerate(self.sct.monitors[1:])]
         self.names_file = NAMES_FILE
         try:
-            self.display_names = json.loads(self.names_file.read_text(encoding="utf-8"))
+            self.display_names = safe_store.read_json(self.names_file)
         except Exception:
             self.display_names = {}
         self.windows = {}
@@ -3466,6 +3576,10 @@ class App:
         self.section_columns = {"displays": "left", "timer": "right", "media": "right"}
         self.load_dashboard()
         dashboard_menu.install(self, sys.modules[__name__])     # packed first: stays at the top
+        if not hasattr(self, "events"):
+            self.events = event_tools.EventTools(self, DATA_DIR)
+        if self.console():
+            self.events.build_dock(r)               # operator console: cue list at the left
         self.page = ScrollFrame(r, on_width=self.on_page_width)
         self.page.pack(fill="both", expand=True)
         self.wheel_targets[str(r)] = self.page.scroll
@@ -3485,44 +3599,21 @@ class App:
         tk.Label(name, text="Tanghal Deck", font=(UI_FONT, 16, "bold"), bg=PANEL, fg=FG).pack(anchor="w")
         tk.Label(name, text="Control every screen from one place", font=(UI_FONT, 9), bg=PANEL,
                  fg=MUTED).pack(anchor="w")
-        flow(top, [brand,
-                   self.btn(top, "Check for updates", self.check_for_updates, small=True),
+        cues, restore, check, black = self.events.buttons(top)
+        if self.console():
+            cues.config(text="⋯  Cue options")
+        self.cue_btn, self.header = cues, top
+        red, red_hover = "#c62828", "#a51f1f"         # the only solid red button: easy to find, hard to mistake
+        black.config(text="■  EMERGENCY BLACK", bg=red, fg="white", activebackground=red_hover,
+                     activeforeground="white", font=(UI_FONT, 10, "bold"))
+        black.bind("<Enter>", lambda e: black.config(bg=red_hover))
+        black.bind("<Leave>", lambda e: black.config(bg=red))
+        gap = tk.Frame(top, bg=PANEL, width=28, height=1)    # keeps it away from the other buttons
+        flow(top, [brand, cues, restore, check,
+                   self.btn(top, "⚙  Settings", self.open_settings, small=True),
                    self.btn(top, "▦  Customize", self.open_customize, small=True),
-                   self.btn(top, "⚙  Settings", self.open_settings, small=True)], right=3)
-        tk.Frame(c, bg=ACCENT, height=2).pack(fill="x")
-
-        # Modern section navigation: quick jumps without replacing existing tools.
-        nav = tk.Frame(c, bg=PANEL)
-        nav.pack(fill="x", padx=16, pady=(8, 10))
-        extra, ends = [], []
-
-        def show_panel(show):
-            toggle.config(text="◀  Hide panel" if show else "▶  Open panel")
-            nav.after_idle(arrange_nav)
-
-        def toggle_panel():
-            show = not self.settings.get("show_nav_panel")
-            self.settings.set("show_nav_panel", show)
-            self.settings.save()
-            show_panel(show)
-
-        toggle = self.btn(nav, "", toggle_panel, small=True)
-        self.toggle_nav_panel = toggle_panel
-        self.nav_buttons = {}
-        for label, key in (("Overview", "overview"), ("Displays", "displays"),
-                           ("Timer", "timer"), ("Media", "media")):
-            b = self.btn(nav, label, lambda k=key: self.navigate_section(k), small=True)
-            extra.append(b)
-            self.nav_buttons[key] = b
-        for label, command in (("Remote access", self.open_remote_access),
-                               ("Remote control", self.open_remote_control),
-                               ("MIDI Control", self.open_midi_control)):
-            extra.append(self.btn(nav, label, command, small=True))
-        arrange_nav = flow(nav, lambda: [toggle] + (extra if self.settings.get("show_nav_panel") else []) + ends,
-                           right=0)
-        show_panel(self.settings.get("show_nav_panel"))
-
-        tk.Frame(c, bg=ACCENT, height=1).pack(fill="x", pady=(0, 10))
+                   gap, black], right=7)
+        tk.Frame(c, bg=ACCENT, height=2).pack(fill="x", pady=(0, 10))
 
         bar = self.card(c, fill="x", padx=16)
 
@@ -3543,7 +3634,9 @@ class App:
         group("Remote")
         add("Remote access", self.open_remote_access)
         add("Control another PC", self.open_remote_control)
-        add("●  Camera & Live", lambda: open_camera(self), primary=True)
+        add("MIDI Control", self.open_midi_control)
+        group("Camera")
+        add("●  Camera & Live", lambda: open_camera(self))
         add("Close all", self.close_all, danger=True)
         flow(bar, tools, right=1, pady=5)
 
@@ -4112,9 +4205,40 @@ class App:
             self.build_panels()
 
     # ---------- dashboard customizing ----------
+    def console(self):
+        return getattr(self, "layout_name", self.settings.get("layout")) == "console"
+
+    def set_layout(self, name):
+        """Switches between Classic and Operator Console while the app is running."""
+        if name == self.layout_name:
+            return
+        self.save_dashboard()                       # keeps the positions of the layout being left
+        if self.console():
+            self.console_columns = dict(self.section_columns)
+            self.section_columns = dict(self.classic_columns)
+            self.events.side.destroy()
+            self.cue_btn.config(text="▶  Cue list")
+        else:
+            self.classic_columns = dict(self.section_columns)
+            self.section_columns = dict(self.console_columns)
+            self.events.build_dock(self.root, before=self.page)
+            self.cue_btn.config(text="⋯  Cue options")
+            if os.name == "nt":
+                self.root.state("zoomed")
+        self.layout_name = name
+        self.settings.set("layout", name)
+        self.settings.save()
+        self.root.update_idletasks()
+        self.header.reflow()
+        self.apply_dashboard()
+        self.layout_key = None
+        self.relayout()
+        self.save_dashboard()
+
     def load_dashboard(self):
+        self.layout_name = self.settings.get("layout")
         try:
-            data = json.loads(DASHBOARD_FILE.read_text(encoding="utf-8"))
+            data = safe_store.read_json(DASHBOARD_FILE)
         except Exception:
             data = {}
         order = [k for k in data.get("order", []) if k in SECTIONS]
@@ -4128,13 +4252,20 @@ class App:
         for key in SECTIONS:
             if saved_columns.get(key) in ("left", "right", "bottom"):
                 self.section_columns[key] = saved_columns[key]
+        self.classic_columns = dict(self.section_columns)     # each layout remembers its own positions
+        self.console_columns = dict(displays="left", timer="right", media="right")
+        self.console_columns.update(data.get("console_columns", {}))
+        if self.console():
+            self.section_columns = dict(self.console_columns)
 
     def save_dashboard(self):
         data = dict(order=self.order, hidden=sorted(self.hidden), preview_h=self.preview_h,
                     timer_size=self.timer_size, media_extra=self.media_extra, card_widths=self.card_widths,
                     section_columns=self.section_columns)
+        if self.console():
+            data.update(section_columns=self.classic_columns, console_columns=self.section_columns)
         try:
-            DASHBOARD_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            safe_store.write_text(DASHBOARD_FILE, json.dumps(data, indent=2))
         except OSError as e:
             print("could not save the dashboard:", e)
 
@@ -4367,18 +4498,42 @@ class App:
             return
         win = self.customize_win = tk.Toplevel(self.root)
         win.title("Customize dashboard")
-        win.configure(bg=BG, padx=16, pady=12)
+        win.configure(bg=BG)
         win.transient(self.root)
-        win.resizable(False, False)
+        win.minsize(430, 420)
+        height = min(760, win.winfo_screenheight() - 120)
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - 540) // 2)
+        win.geometry(f"540x{height}+{x}+{max(0, self.root.winfo_rooty())}")
+
+        head = tk.Frame(win, bg=PANEL, padx=20, pady=12)
+        head.pack(side="top", fill="x")
+        tk.Label(head, text="Customize dashboard", bg=PANEL, fg=FG, font=(UI_FONT, 15, "bold")).pack(anchor="w")
+        tk.Label(head, text="Changes are applied and saved right away.", bg=PANEL, fg=MUTED,
+                 font=(UI_FONT, 9)).pack(anchor="w")
+        foot = tk.Frame(win, bg=PANEL, padx=20, pady=12)
+        foot.pack(side="bottom", fill="x")
+        body = ScrollFrame(win)
+        body.pack(fill="both", expand=True)
+        self.wheel_targets[str(win)] = body.scroll
+
+        def section(title, hint=""):
+            tk.Label(body.inner, text=title, bg=BG, fg=MUTED,
+                     font=(UI_FONT, 9, "bold")).pack(anchor="w", padx=20, pady=(14, 4))
+            box = self.card(body.inner, fill="x", padx=16)
+            inside = tk.Frame(box, bg=CARD, padx=14, pady=10)
+            inside.pack(fill="x")
+            if hint:
+                note = tk.Label(inside, text=hint, bg=CARD, fg=MUTED, font=(UI_FONT, 9), anchor="w",
+                                justify="left")
+                note.pack(fill="x", pady=(0, 6))
+                wrap_label(note)
+            return inside
 
         def changed():
             self.apply_dashboard()
             self.layout_key = None
             self.relayout()
             self.save_dashboard()
-
-        def heading(parent, text):
-            tk.Label(parent, text=text, bg=BG, fg=MUTED, font=(UI_FONT, 9, "bold")).pack(anchor="w", pady=(8, 2))
 
         def check(parent, text, key):
             var = tk.BooleanVar(win, value=key not in self.hidden)
@@ -4387,10 +4542,7 @@ class App:
                 self.hidden.discard(key) if var.get() else self.hidden.add(key)
                 changed()
 
-            box = tk.Checkbutton(parent, text=text, variable=var, command=toggle, bg=BG, fg=FG, selectcolor=INPUT,
-                                 activebackground=BG, activeforeground=FG, anchor="w")
-            box.var = var
-            return box
+            return self.switch(parent, text, var, toggle)
 
         def move(key, step):
             i = self.order.index(key)
@@ -4466,46 +4618,50 @@ class App:
             self._layout_status.configure(text=f"Applied: {name.split(' — ', 1)[0]}")
 
         def fill():
-            for w in win.winfo_children():
+            for w in body.inner.winfo_children():
                 w.destroy()
-            heading(win, "CUSTOMIZE LAYOUT")
-            layout_row = tk.Frame(win, bg=BG)
-            layout_row.pack(fill="x", pady=(2, 4))
-            layout_var = tk.StringVar(win, value=current_layout_name())
-            layout_picker = ttk.Combobox(
-                layout_row, textvariable=layout_var,
-                values=list(layout_presets) + ["Custom layout"],
-                state="readonly", width=48
-            )
-            layout_picker.pack(fill="x", pady=(2, 3))
-            self._layout_status = tk.Label(
-                layout_row, text="Choose a layout to arrange the dashboard automatically.",
-                bg=BG, fg=MUTED, font=(UI_FONT, 8), anchor="w", wraplength=330, justify="left"
-            )
-            self._layout_status.pack(fill="x", pady=(2, 4))
-            layout_picker.bind("<<ComboboxSelected>>", lambda _event: apply_layout_preset(layout_var.get()))
-            heading(win, "SECTIONS (show and order)")
-            tk.Label(win, text="Drag any section header to dock it on another section. Drag the divider between bottom sections to resize them. The layout reflows when the window is resized.",
-                     bg=BG, fg=MUTED, font=(UI_FONT, 9), wraplength=260, justify="left").pack(anchor="w")
-            for key in self.order:
-                line = tk.Frame(win, bg=BG)
-                line.pack(fill="x")
-                check(line, SECTIONS[key], key).pack(side="left")
-                self.btn(line, "▼", lambda k=key: move(k, 1), small=True).pack(side="right", padx=2)
-                self.btn(line, "▲", lambda k=key: move(k, -1), small=True).pack(side="right", padx=2)
-            heading(win, "DISPLAYS")
-            for m in self.mons:
-                check(win, self.display_name(m), f"display:{m.idx}").pack(anchor="w")
-            heading(win, "BUTTONS ON EACH DISPLAY")
-            grid = tk.Frame(win, bg=BG)
-            grid.pack(fill="x")
-            for n, name in enumerate(CARD_BUTTONS):
-                check(grid, name, f"button:{name}").grid(row=n // 2, column=n % 2, sticky="w", padx=(0, 16))
-            foot = tk.Frame(win, bg=BG)
-            foot.pack(fill="x", pady=(12, 0))
-            self.btn(foot, "Reset to default", reset, small=True).pack(side="left")
-            self.btn(foot, "Done", win.destroy, small=True, primary=True).pack(side="right")
 
+            row = section("LAYOUT")
+            for i, (value, title, about) in enumerate((
+                    ("classic", "Classic", "The familiar dashboard"),
+                    ("console", "Operator Console", "Cue list on the left"))):
+                on = value == self.layout_name
+                row.columnconfigure(i, weight=1, uniform="layout")
+                b = self.btn(row, f"{title}\n{about}", lambda v=value: (self.set_layout(v), fill()), primary=on)
+                b.config(pady=10)
+                b.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0))
+
+            box = section("ARRANGEMENT")
+            layout_var = tk.StringVar(win, value=current_layout_name())
+            picker = ttk.Combobox(box, textvariable=layout_var, values=list(layout_presets) + ["Custom layout"],
+                                  state="readonly", font=(UI_FONT, 10))
+            picker.pack(fill="x", ipady=3)
+            self._layout_status = tk.Label(box, text="Choose a preset to arrange the sections.", bg=CARD,
+                                           fg=MUTED, font=(UI_FONT, 9), anchor="w", justify="left")
+            self._layout_status.pack(fill="x", pady=(6, 0))
+            picker.bind("<<ComboboxSelected>>", lambda _e: apply_layout_preset(layout_var.get()))
+
+            box = section("SECTIONS", "Turn sections on or off and set their order. You can also drag "
+                                      "a section header on the dashboard to dock it.")
+            for key in self.order:
+                line = tk.Frame(box, bg=CARD)
+                line.pack(fill="x", pady=2)
+                check(line, SECTIONS[key], key).pack(side="left")
+                self.btn(line, "▼", lambda k=key: move(k, 1), small=True).pack(side="right")
+                self.btn(line, "▲", lambda k=key: move(k, -1), small=True).pack(side="right", padx=4)
+
+            box = section("DISPLAYS")
+            for m in self.mons:
+                check(box, self.display_name(m), f"display:{m.idx}").pack(anchor="w", pady=3)
+
+            grid = section("BUTTONS ON EACH DISPLAY")
+            grid.columnconfigure((0, 1), weight=1, uniform="buttons")
+            for n, name in enumerate(CARD_BUTTONS):
+                check(grid, name, f"button:{name}").grid(row=n // 2, column=n % 2, sticky="w", pady=3)
+            tk.Frame(body.inner, bg=BG, height=16).pack()
+
+        self.btn(foot, "Reset to default", reset).pack(side="left")
+        self.btn(foot, "Done", win.destroy, primary=True, width=10).pack(side="right")
         fill()
 
     def current_preview_height(self):
@@ -4567,7 +4723,7 @@ class App:
         self.panels = {}
         self._ptr_dirty = True
         if len(self.mons) < 2:
-            tk.Label(self.panels_frame, bg=PANEL, fg=BAD, font=(UI_FONT, 11), padx=14, pady=10, wraplength=max(200, self.page_width - 60),
+            tk.Label(self.panels_frame, bg=PANEL, fg=BAD, font=(UI_FONT, 11), padx=14, pady=10, wraplength=max(200, self.displays_width() - 60),
                      justify="left",
                      text="Only one display was found. In Windows, press Win+P and choose Extend, then click Refresh."
                      ).pack(fill="x", padx=10, pady=(8, 0))
@@ -4671,7 +4827,7 @@ class App:
     # The folder names are saved separately too, so that an empty folder is not lost.
     def load_folders(self):
         try:
-            names = json.loads(LYRICS_FOLDERS_FILE.read_text(encoding="utf-8"))
+            names = safe_store.read_json(LYRICS_FOLDERS_FILE)
             names = [n for n in names if isinstance(n, str) and n]
         except Exception:
             names = []
@@ -4897,7 +5053,7 @@ class App:
             return
         self.display_names[str(mon.idx)] = new_name
         try:
-            self.names_file.write_text(json.dumps(self.display_names, indent=2, ensure_ascii=False), encoding="utf-8")
+            safe_store.write_text(self.names_file, json.dumps(self.display_names, indent=2, ensure_ascii=False))
         except Exception as e:
             messagebox.showwarning("Display label", f"Label changed for this session, but could not be saved:\n{e}")
         self.build_panels()
@@ -4959,14 +5115,15 @@ class App:
 
 
     # ---------- PowerPoint ----------
-    def show_powerpoint(self, mon):
-        path = self.pick_file(f"Choose PowerPoint for {self.display_name(mon)}",
+    def show_powerpoint(self, mon, path=None):
+        path = path or self.pick_file(f"Choose PowerPoint for {self.display_name(mon)}",
                               ("presentation",), "presentation_folder", "last_presentation_dir")
         if not path:
             return
         self.stop_ppt()
         self.close_display(mon.idx)  # a black screen / timer / media window would sit on top of the slide show
         self.ppt_path = path
+        self.ppt_last_idx = 0
         taken = self.stage_on(mon.idx)
         if taken is not None:
             self.stop_stage(taken.kind)
@@ -5338,6 +5495,10 @@ class App:
     def sync_test_mon(self, window):
         """Remember which hidden window the preview of this test screen has to copy."""
         m = window.mon
+        gpu = getattr(window, "gpu", None)
+        if gpu is not None and gpu.ready and gpu.hwnd:     # the video is in the graphics card's window
+            m.hwnd, m.live = gpu.hwnd, True
+            return
         m.hwnd, m.live = window.win.winfo_id(), True
         try:
             m.hwnd = ctypes.windll.user32.GetAncestor(m.hwnd, 2) or m.hwnd   # the outer window
@@ -5347,6 +5508,8 @@ class App:
     def test_frame(self, m):
         """What a test screen is showing (called from the preview thread)."""
         black = Image.new("RGB", (m.w, m.h), "black")
+        if getattr(self, "blackout", False):    # Emergency black
+            return black
         if self.ppt_ctl is not None and self.ppt_mon is not None and self.ppt_mon.idx == m.idx:
             src = self.ppt_cur_src      # the slide show itself is hidden: show the current slide
             if src is not None:
@@ -5472,10 +5635,13 @@ class App:
                 pl = w.player if w.mode == "media" else None
                 if pl is not None and w.arg[1] == "video" and getattr(pl, "started", False) and not pl.paused:
                     fast.setdefault(w.mon.idx, PreviewWorker.VIDEO)
+                elif w.mon.virtual and w.mode == "lyrics" and w.gpu is not None and w.gpu.ready:
+                    # test screen on the graphics card: the preview is the only view, keep it moving
+                    fast.setdefault(w.mon.idx, 1.0 / performance.get("fps"))
                 elif w.mode in ("lyrics", "scripture") and w.arg.get("style", {}).get("bg_media"):
-                    fast.setdefault(w.mon.idx, PreviewWorker.BACKDROP)
+                    fast.setdefault(w.mon.idx, performance.get("grab"))
             for s in self.stages.values():   # keep their previews in step with the lyrics or verse
-                fast.setdefault(s.mon.idx, PreviewWorker.BACKDROP)
+                fast.setdefault(s.mon.idx, performance.get("grab"))
             panels = []
             for m in self.mons:
                 p = self.panels.get(m.idx)
@@ -5783,6 +5949,9 @@ class App:
         win.geometry(f"{width}x{height}")
 
     # ---------- settings dialog ----------
+    def open_performance(self):
+        performance.open_window(self, dict(BG=BG, CARD=CARD, FG=FG, MUTED=MUTED, INPUT=INPUT))
+
     def open_settings(self):
         if self.dialog is not None:
             try:
@@ -5826,7 +5995,7 @@ class App:
             timer_vol=tk.IntVar(value=s.get("timer_volume")),
             media_vol=tk.IntVar(value=s.get("media_volume")),
             muted=tk.BooleanVar(value=s.get("media_muted")),
-            theme=tk.StringVar(value=s.get("theme")),
+            theme=tk.StringVar(value=theme_name(s.get("theme"))),
             ui_font=tk.StringVar(value=s.get("ui_font")),
             digits_font=tk.StringVar(value=s.get("digits_font")),
             scale=tk.StringVar(value=dict(SCALE_CHOICES).get(s.get("text_scale"), "Normal (100%)")),
@@ -6010,13 +6179,13 @@ class App:
             s.set("timer_volume", int(v["timer_vol"].get()))
             s.set("media_volume", int(v["media_vol"].get()))
             s.set("media_muted", bool(v["muted"].get()))
-            before = (s.get("theme"), s.get("ui_font"), s.get("digits_font"), s.get("text_scale"))
+            before = (theme_name(s.get("theme")), s.get("ui_font"), s.get("digits_font"), s.get("text_scale"))
             scale_value = next((n for n, label in SCALE_CHOICES if label == v["scale"].get()), 100)
             s.set("theme", v["theme"].get())
             s.set("ui_font", v["ui_font"].get() or DEFAULT_UI_FONT)
             s.set("digits_font", v["digits_font"].get() or DEFAULT_DIGITS_FONT)
             s.set("text_scale", scale_value)
-            appearance_changed = before != (s.get("theme"), s.get("ui_font"), s.get("digits_font"), s.get("text_scale"))
+            appearance_changed = before != (theme_name(s.get("theme")), s.get("ui_font"), s.get("digits_font"), s.get("text_scale"))
             err = s.save()
             self.apply_settings()
             if err:
@@ -6088,51 +6257,10 @@ class App:
         remote_client.open_window(self, DATA_DIR, colors)
 
     def open_remote_access(self):
-        remote = self.remote
-        d = tk.Toplevel(self.root)
-        d.title("Remote access")
-        d.configure(bg=CARD)
-        d.transient(self.root)
-        d.grab_set()
-
-        def copy(text):
-            self.root.clipboard_clear()
-            self.root.clipboard_append(text)
-
-        def draw():
-            for child in d.winfo_children():
-                child.destroy()
-
-            def label(text, color=FG, bold=False):
-                tk.Label(d, text=text, bg=CARD, fg=color, justify="left", wraplength=430,
-                         font=(UI_FONT, 10, "bold" if bold else "normal")).pack(anchor="w", padx=16, pady=3)
-
-            label("Let a phone, a web browser or Tanghal Deck on another PC control this one, using Tailscale.")
-            on = remote.server is not None
-            label("Remote access is ON" if on else "Remote access is OFF", bold=True)
-            if remote.error:
-                label(remote.error, "#ff7b7b")
-            if on:
-                ip = remote_access.tailscale_ip()
-                if ip:
-                    address = f"http://{ip}:{remote_access.PORT}"
-                    for name, value in (("Address", address), ("Access key", remote.config["key"])):
-                        row = tk.Frame(d, bg=CARD)
-                        row.pack(fill="x", padx=16, pady=3)
-                        tk.Label(row, text=f"{name}:  {value}", bg=CARD, fg=FG,
-                                 font=(UI_FONT, 11)).pack(side="left")
-                        self.btn(row, "Copy", lambda v=value: copy(v), small=True).pack(side="right")
-                    label("This 256-bit key grants administrator access to the remote controls. Keep it private. Rotating it disconnects all remote clients. This PC must stay on, awake and running TanghalDeck.", MUTED)
-                else:
-                    label("Tailscale is not connected. Install it, sign in, then click Check again.", "#ff7b7b")
-            row = tk.Frame(d, bg=CARD)
-            row.pack(fill="x", padx=12, pady=12)
-            self.btn(row, "Turn off" if on else "Turn on",
-                     lambda: (remote.set_enabled(not on), draw()), primary=True).pack(side="left", padx=4)
-            self.btn(row, "Check again", draw).pack(side="left", padx=4)
-            self.btn(row, "New key", lambda: (remote.new_key(), draw())).pack(side="left", padx=4)
-            self.btn(row, "Close", d.destroy).pack(side="left", padx=4)
-        draw()
+        colors = dict(card=CARD, fg=FG, muted=MUTED, input=INPUT, accent=ACCENT,
+                      on_accent=ON_ACCENT, bad=BAD, font=UI_FONT,
+                      panel=PANEL, selected=ROW_CUR)
+        remote_admin_ui.open_window(self, colors)
 
     def quit(self):
         if self._quitting:
@@ -6166,9 +6294,10 @@ def share_test_screens(app, proc, shown):
         for m in app.mons:
             if not m.virtual:
                 continue
-            entry = dict(name=app.display_name(m), w=m.w, h=m.h, hwnd=m.hwnd if m.live else 0, image="")
+            entry = dict(name=app.display_name(m), w=m.w, h=m.h, hwnd=m.hwnd if m.live and not getattr(app, "blackout", False) else 0, image="")
             src = app.ppt_cur_src
-            if app.ppt_ctl is not None and app.ppt_mon is not None and app.ppt_mon.idx == m.idx and src is not None:
+            if (app.ppt_ctl is not None and app.ppt_mon is not None and app.ppt_mon.idx == m.idx and src is not None
+                    and not getattr(app, "blackout", False)):
                 path = DATA_DIR / f"test_slide_{m.idx}.png"      # the hidden slide show is only a picture
                 if shown.get(m.idx) is not src:
                     src.save(path)
@@ -6198,8 +6327,11 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--camera"]:
         import camera_qt
         name = Settings(SETTINGS_FILE).get("theme")
-        colors = THEMES.get(system_theme() if name == "system" else name, THEMES["dark"])
+        colors = THEMES[theme_name(name)]
         camera_qt.main(sys.argv[2], grab_hidden_window, colors)
+    if sys.argv[1:2] == ["--lyrics-gpu"]:
+        gpu_lyrics.main(sys.argv[2:])
+        raise SystemExit
     try:
         import window_buttons
         window_buttons.install_tk()

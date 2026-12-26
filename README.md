@@ -16,7 +16,7 @@ Run every screen from one Windows app. Send a PowerPoint, a countdown timer, a m
 - Copy (mirror) one display onto another
 - Unified browser/mobile remote: connect from a computer, phone or tablet and use dedicated Lyrics, Bible, Timer and PowerPoint controls; the responsive interface supports touch input and can be added to a phone home screen
 - Remote permissions: the browser remote controls presentation content, timer and PowerPoint; Camera & Live and streaming controls are intentionally not exposed remotely and must be operated on the main TanghalDeck PC
-- Control another PC: on the PC to be controlled, click **Remote access** and turn it on; on the other, click **Control another PC** and paste the address and access key (both PCs need Tailscale)
+- Control another PC: on the PC to be controlled, click **Remote access** and turn it on; on the other, click **Control another PC** and enter the address and your 6-digit PIN (both PCs need Tailscale)
 
 Lyrics and lyrics-background preferences are stored locally in `%APPDATA%\DisplayControl` when installed (`saved_lyrics.json` and `lyrics_style.json`), so they remain writable even when the app is installed under Program Files and survive app upgrades. When running from source, the files are stored beside the Python script. Existing files beside an older installed executable are read as a migration fallback.
 
@@ -117,13 +117,9 @@ Microphone and desktop-audio capture workers retry the selected device after a c
 Camera & Live watches for camera-device changes in the Qt preview. If the selected camera is unplugged or reports a capture error, TanghalDeck retries that same camera when it becomes available again; it does not silently switch to a different camera. The legacy FFmpeg preview also retries capture failures with an increasing delay capped at 15 seconds. Retry timers are cancelled when their window closes. Encoder startup failures release the temporary local audio socket, and forced shutdown waits briefly for FFmpeg to exit.
 
 
-### Remote access security (Batch 05)
-
-- Remote access remains restricted to loopback and Tailscale IP addresses; it is not exposed as a public Internet service.
-- Access keys are 256-bit random values. Older shorter keys are upgraded automatically; existing remote devices must use the newly displayed key.
-- Five failed key attempts from one client address within five minutes trigger a ten-minute lockout.
-- Security audit events are stored locally in `remote_audit.log` (with rotation). The audit records event type, client address and limited action metadata; it does not record access keys, passwords, song lyrics or request bodies.
-- Use **Remote access → New key** to revoke the previous key on all browser and Windows remote clients.
-- Browser access is responsive and can be opened from a phone connected to the same Tailscale network. The browser and Windows remote client share the same administrator key.
-- The remote web page and Windows client currently expose the remote operations implemented by TanghalDeck's remote API. Camera/live-studio controls and other local-only functions are not all remotely exposed yet.
-- The HTTP address shown by TanghalDeck is intended for use only over Tailscale. Tailscale encrypts traffic between tailnet devices; do not port-forward this service or expose port 8765 directly to the Internet.
+### Remote access security
+- Only loopback and Tailscale addresses are accepted; the service is not for the public Internet.
+- **Remote access → Add person** gives each person their own 6-digit PIN and the sections they may use. The PIN is shown once. At first sign-in the person may replace it with their own; the PIN column shows when they did.
+- Five wrong PINs lock that device for 10 minutes; twenty from all devices within 15 minutes lock all new sign-ins for 15 minutes. **Unlock sign-in** clears this.
+- A session ends after 12 hours unused (14 days with "Keep me signed in"), and after 30 days in any case. **New PIN**, **Remove** and **Sign out** take effect at once.
+- **Activity log** shows who signed in and what they did, and exports to CSV. PINs, session tokens and song lyrics are never logged.

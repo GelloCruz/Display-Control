@@ -1,3 +1,25 @@
+# 1.1.30
+
+### Video backgrounds and performance
+- Video lyrics backgrounds now play on the graphics card, including in Test mode.
+- New Performance window: PC specs, speed test and quality modes.
+- Smoother test screen preview while presenting.
+- Fixed: with a graphics card video, Emergency black now stays black.
+
+### Live events
+- Emergency black, pre-event check and cue list.
+- Live Production Studio: Preview and Program, multiple cameras, overlays and transitions.
+- Media Library and Recently deleted songs.
+- Safer saving of data files.
+
+### Remote access: access control and activity log
+- Each person signs in with their own 6-digit PIN, with their own permissions. The old shared access key no longer works.
+- People can choose their own PIN at first sign-in.
+- New activity log, signed-in device list and sign-in lockout.
+- Fixed: Bible search in the browser remote did not work.
+- Fixed: "Go to slide" with an empty box jumped to slide 1.
+- Fixed: the PIN of a newly added person was not shown.
+
 # 1.1.29
 
 ### Mixer FX

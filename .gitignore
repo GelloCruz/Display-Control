@@ -43,3 +43,15 @@ diagnostics/
 
 # Local remote audit logs
 remote_audit.log
+deleted_songs.json
+
+# local data and backups (never commit: paths, keys, song lists)
+*.bak
+media_library.json
+media_thumbs/
+camera_command.json
+camera_state.json
+cues.json
+deleted_songs.json
+mixer_scenes.json
+scenes.json

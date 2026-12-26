@@ -28,6 +28,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
+Name: "firewall"; Description: "Allow phone remote access over Tailscale (asks for admin permission)"; GroupDescription: "Remote access:"
 
 [Files]
 Source: "dist\DisplayControl\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -42,7 +43,12 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
+; port 8765, Tailscale addresses only; any older copy of the rule is removed first so it is never doubled
+Filename: "{cmd}"; Parameters: "/c netsh advfirewall firewall delete rule name=""TanghalDeck Remote"" & netsh advfirewall firewall add rule name=""TanghalDeck Remote"" dir=in action=allow protocol=TCP localport=8765 remoteip=100.64.0.0/10 profile=any"; Verb: "runas"; Flags: shellexec runhidden waituntilterminated skipifsilent; Tasks: firewall; StatusMsg: "Allowing remote access through Windows Firewall..."
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{cmd}"; Parameters: "/c netsh advfirewall firewall delete rule name=""TanghalDeck Remote"""; Verb: "runas"; Flags: shellexec runhidden waituntilterminated; RunOnceId: "RemoveRemoteFirewallRule"
 
 [UninstallDelete]
 Type: files; Name: "{app}\settings.json"

@@ -2,6 +2,9 @@
 
 Names such as tk or BG come from display_control (see app_parts.py)."""
 
+import safe_store
+import recently_deleted
+
 
 class LyricsPages:
     # ---------- saved lyrics library ----------
@@ -11,7 +14,7 @@ class LyricsPages:
             legacy = APP_DIR / "saved_lyrics.json"
             if not source.exists() and legacy.exists():
                 source = legacy
-            data = json.loads(source.read_text(encoding="utf-8"))
+            data = safe_store.read_json(source)
             return data if isinstance(data, list) else []
         except Exception:
             return []
@@ -20,13 +23,67 @@ class LyricsPages:
         try:
             LYRICS_FILE.parent.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(self.lyrics_songs, ensure_ascii=False, indent=2)
-            temp_file = LYRICS_FILE.with_suffix(".json.tmp")
-            temp_file.write_text(payload, encoding="utf-8")
-            temp_file.replace(LYRICS_FILE)
+            safe_store.write_text(LYRICS_FILE, payload)
             return True
         except Exception as e:
             messagebox.showerror("Saved Lyrics", f"Could not save lyrics.\n\n{e}", parent=self.root)
             return False
+
+    # ---------- recently deleted ----------
+    def trash_file(self):
+        return LYRICS_FILE.parent / "deleted_songs.json"
+
+    def trash_song(self, song, by):
+        try:
+            recently_deleted.add(self.trash_file(), song, by)
+            return True
+        except OSError:
+            return False
+
+    def deleted_songs(self):
+        return [recently_deleted.describe(e) for e in recently_deleted.load(self.trash_file())]
+
+    def restore_song(self, entry_id):
+        """Put a deleted song back. Returns False when it is no longer in the list or cannot be saved."""
+        entry = next((e for e in recently_deleted.load(self.trash_file()) if e.get("id") == entry_id), None)
+        if entry is None:
+            return False
+        song = dict(entry["song"])
+        if song.get("folder") not in self.lyrics_folders:
+            song.pop("folder", None)
+        self.lyrics_songs.append(song)
+        if not self.save_lyrics():
+            self.lyrics_songs.pop()
+            return False
+        try:
+            recently_deleted.remove(self.trash_file(), entry_id)
+        except OSError:
+            pass                      # it is back; at worst it stays listed
+        return True
+
+    def show_recently_deleted(self):
+        d = tk.Toplevel(self.lyrics_manager)
+        d.title("Recently deleted")
+        d.configure(bg=CARD, padx=12, pady=12)
+        d.transient(self.lyrics_manager)
+        box = tk.Listbox(d, width=60, height=12, bg=INPUT, fg=FG, highlightthickness=0)
+        box.pack(fill="both", expand=True)
+        shown = []
+
+        def draw():
+            shown[:] = self.deleted_songs()
+            box.delete(0, "end")
+            for e in shown:
+                box.insert("end", f"{e['title']}   —   {e['by']}, {e['when']}")
+
+        def restore():
+            chosen = box.curselection()
+            if chosen and self.restore_song(shown[chosen[0]]["id"]):
+                self.refresh_lyrics_list()
+            draw()
+
+        self.btn(d, "Restore", restore, small=True).pack(pady=(8, 0))
+        draw()
 
     # ---------- import / export ----------
     def export_lyrics_menu(self):
@@ -140,8 +197,9 @@ class LyricsPages:
         head = tk.Frame(win, bg=CARD); head.pack(fill="x", padx=12, pady=12)
         flow(head, [tk.Label(head, text="SAVED LYRICS", bg=CARD, fg=FG, font=(UI_FONT, 16, "bold")),
                     tk.Label(head, text=f"Presenting to {self.display_name(mon)}", bg=CARD, fg=MUTED),
+                    self.btn(head, "⚡  Performance", self.open_performance, small=True),
                     self.btn(head, "▦  Customize Layout", self.customize_lyrics_layout, small=True)],
-             right=1, pady=8)
+             right=2, pady=8)
         body = tk.Frame(win, bg=BG); body.pack(fill="both", expand=True, padx=12, pady=(0,12))
         # The bar between the two panels can be dragged to resize them.
         panes = tk.PanedWindow(body, orient="horizontal", bg=BG, bd=0, sashwidth=8,
@@ -204,7 +262,11 @@ class LyricsPages:
         def rewrap_list():                # song names and lyrics wrap to the new panel width
             list_size["job"] = None
             if self.lyrics_list_canvas.winfo_exists():
-                self.refresh_lyrics_list()
+                wrap = max(180, self.lyrics_list_canvas.winfo_width() - 65)
+                for label in self._lyric_cards:
+                    if label.winfo_exists():
+                        label.configure(wraplength=wrap)
+                win.after_idle(fit_lyrics_list_region)
         def on_list_resize(e):
             self.lyrics_list_canvas.itemconfigure(self._lyrics_list_window, width=e.width)
             fit_lyrics_list_region()
@@ -219,12 +281,16 @@ class LyricsPages:
         actions.pack(fill="x",padx=8,pady=8,side="bottom",before=list_shell)   # keep visible when short
         for label,fn in (("＋ New",self.new_lyric),("Edit",self.edit_lyric),("Delete",self.delete_lyric)):
             self.btn(actions,label,fn,small=True).pack(side="left",padx=2,expand=True,fill="x")
+        self.btn(left,"Recently deleted",self.show_recently_deleted,small=True).pack(fill="x",padx=10,side="bottom",before=list_shell)
         right=tk.Frame(panes,bg=CARD)
         panes.add(right, minsize=360, stretch="always")
         tk.Label(right,text="PRESENTATION PREVIEW",bg=CARD,fg=MUTED,font=(UI_FONT,10,"bold")).pack(anchor="w",padx=12,pady=(12,5))
         self.lyrics_preview=tk.Canvas(right,bg=self.lyrics_style.get("background","#081326"),highlightthickness=0,relief="flat",width=1,height=80)
         self.lyrics_preview.pack(fill="both",expand=True,padx=12,pady=5)
-        self.lyrics_preview.bind("<Configure>",lambda e:self.draw_lyrics_manager_preview())
+        self.lyrics_preview.bind("<Configure>", self.lyrics_preview_resized)
+        self._preview_size = None
+        self._preview_settle_job = None
+        self._preview_still = None
         self._lyrics_preview_phase = 0.0
         self._lyrics_preview_job = None
         stage_row = tk.Frame(right, bg=CARD)
@@ -246,6 +312,9 @@ class LyricsPages:
 
         def arrange_controls(e):
             columns = 4 if e.width >= 560 else 2
+            if columns == getattr(ctr, "_columns", None):
+                return
+            ctr._columns = columns
             for c in range(4):
                 ctr.grid_columnconfigure(c, weight=1 if c < columns else 0,
                                          uniform="lyric-actions" if c < columns else "")
@@ -278,16 +347,50 @@ class LyricsPages:
         self.refresh_lyrics_list()
         self.animate_lyrics_manager_preview()
 
+    def lyrics_preview_resized(self, event):
+        """While the size keeps changing, only slide the finished picture to the middle. The preview
+        is prepared again once, shortly after the dragging stops."""
+        cv = self.lyrics_preview
+        size = (event.width, event.height)
+        old, self._preview_size = self._preview_size, size
+        if old == size:
+            return
+        if old is None:
+            self.draw_lyrics_manager_preview()
+            return
+        cv.move("all", (size[0] - old[0]) / 2, (size[1] - old[1]) / 2)
+        if self._preview_settle_job:
+            cv.after_cancel(self._preview_settle_job)
+        self._preview_settle_job = cv.after(160, self.lyrics_preview_settled)
+
+    def lyrics_preview_settled(self):
+        self._preview_settle_job = None
+        self._preview_still = None
+        if self.lyrics_preview.winfo_exists():
+            self.lyrics_preview.delete("all")      # the moved picture goes back to the corner
+            self.draw_lyrics_manager_preview()
+
     def draw_lyrics_manager_preview(self):
         cv=getattr(self,"lyrics_preview",None)
         if cv is None or not cv.winfo_exists(): return
-        cv.delete("all")
+        if getattr(self, "_preview_settle_job", None): return      # still being resized
         w,h=max(1,cv.winfo_width()),max(1,cv.winfo_height())
         style=self.style_for(self.selected_song()); bg=style.get("background","#081326"); effect=style.get("effect","Aurora")
         image_path=style.get("image","")
         live = next((getattr(d, "_moving_bg", None) for d in self.windows.values() if d.mode == "lyrics"
                      and all(d.arg.get("style", {}).get(k) == style.get(k) for k in SONG_BG_KEYS)), None)
-        media_drawn=draw_moving_background(self,cv,style,w,h,bg,"_lyrics_preview_media_photo", borrow=live)
+        # Over a video, words that are standing still are left alone: only the picture is repainted.
+        song = self.selected_song()
+        still = (w, h, bg, self.lyrics_page, song and song.get("lyrics"), live is not None,
+                 repr([style.get(k) for k in SONG_BG_KEYS + ("text_color", "font")]))
+        if still == getattr(self, "_preview_still", None):
+            if draw_moving_background(self, cv, style, w, h, bg, "_lyrics_preview_media_photo",
+                                      shade=True, borrow=live):
+                return
+        self._preview_still = None
+        cv.delete("!movingbg")      # keep the video picture, redraw everything on top of it
+        media_drawn=draw_moving_background(self,cv,style,w,h,bg,"_lyrics_preview_media_photo",
+                                           shade=True, borrow=live)
         if media_drawn: effect="None"
         if not media_drawn:
             cv.delete("movingbg")
@@ -367,7 +470,7 @@ class LyricsPages:
         song=self.lyrics_songs[idx] if idx is not None else None
         pages=[x.strip() for x in re.split(r"\n\s*\n",song.get("lyrics","").strip()) if x.strip()] if song else []
         page=pages[min(self.lyrics_page,max(0,len(pages)-1))] if pages else ("Select a song or add a new song" if not song else "")
-        if not (media_drawn and live):      # a borrowed display picture is already darkened
+        if not media_drawn:     # over a video the darker box is already part of the picture
             cv.create_rectangle(w*.06,h*.18,w*.94,h*.86,fill="#000000",stipple="gray25",outline="")
         preview_size=max(20,int(min(w,h)*.075))
         now = time.monotonic()
@@ -424,6 +527,9 @@ class LyricsPages:
         preview_font=(style.get("font","Segoe UI"),max(1,size_now),"bold")
         cv.create_text(x+1,y+1,text=showing,fill="#101522",font=preview_font,width=int(w*.84),justify="center")
         cv.create_text(x,y,text=showing,fill=color,font=preview_font,width=int(w*.84),justify="center")
+        if media_drawn and elapsed >= duration + (out_duration if anim and anim.get("old") else 0) \
+                and cv.find_withtag("movingbg"):
+            self._preview_still = still
 
     def animate_lyrics_manager_preview(self):
         if not self.lyrics_manager or not self.lyrics_manager.winfo_exists(): return
@@ -433,13 +539,16 @@ class LyricsPages:
         step = min(0.2, began - getattr(self, "_preview_tick", began - 0.08))
         self._preview_tick = began
         self._lyrics_preview_phase=getattr(self,"_lyrics_preview_phase",0.0)+.06*speed*step/0.08
+        resizing = getattr(self, "_preview_settle_job", None)
         self.draw_lyrics_manager_preview()
         anim = getattr(self, "_lyrics_preview_anim", None)
         length = int(style.get("lyrics_in_duration", 650)) + int(style.get("lyrics_out_duration", 350))
         smooth = style.get("bg_media") or (anim and (time.monotonic() - anim["started"]) * 1000 < length)
-        live = any(d.mode == "lyrics" for d in self.windows.values())
-        goal = 100 if live else 33         # the audience display comes first
-        wait = max(10, goal - int((time.time() - began) * 1000)) if smooth else 80
+        # slow down only for displays that Tk itself has to draw; the graphics card ones do not need it
+        live = any(d.mode == "lyrics" and not (getattr(d, "gpu", None) and d.gpu.ready)
+                   for d in self.windows.values())
+        goal = performance.get("manager") if live else 33         # the audience display comes first
+        wait = max(10, goal - int((time.time() - began) * 1000)) if smooth and not resizing else 80
         self._lyrics_preview_job=self.lyrics_manager.after(wait,self.animate_lyrics_manager_preview)
 
     def refresh_lyrics_list(self):
@@ -463,6 +572,7 @@ class LyricsPages:
 
         for child in self.lyrics_list_frame.winfo_children():
             child.destroy()
+        self._lyric_cards = []
 
         if not self.lyrics_filtered and (q or not self.lyrics_folders):
             tk.Label(self.lyrics_list_frame, text="No saved songs found", bg=INPUT,
@@ -525,6 +635,7 @@ class LyricsPages:
                                           wraplength=max(180, self.lyrics_list_canvas.winfo_width() - 65),
                                           padx=9, pady=9)
                     card_label.pack(fill="x")
+                    self._lyric_cards.append(card_label)
                     for widget in (card, card_label):
                         widget.bind("<Button-1>", lambda e, idx=index, page=page_no:
                                     self.select_lyric_section(idx, page))
@@ -820,6 +931,7 @@ class LyricsPages:
     def delete_lyric(self):
         i=self.selected_lyric_index()
         if i is not None and messagebox.askyesno("Delete song",f"Delete '{self.lyrics_songs[i].get('title')}'?",parent=self.lyrics_manager):
+            self.trash_song(self.lyrics_songs[i],"Main PC")
             self.lyrics_songs.pop(i); self.save_lyrics(); self.refresh_lyrics_list()
 
     def lyrics_background_settings(self):

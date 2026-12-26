@@ -1,8 +1,10 @@
 """Camera & Live window (Qt): GPU preview, screen overlay, lyrics, audio, recording and Facebook Live."""
 import hashlib, json, socket, subprocess, sys, threading, time
+import safe_store
 from string import Template
 from pathlib import Path
 import asio_capture
+import camera_bridge
 import camera_live as cl
 import random
 from PySide6.QtCore import QTimer
@@ -10,6 +12,7 @@ from PySide6.QtWidgets import QSpinBox
 from PySide6.QtWidgets import QInputDialog
 from audio_monitor import InputMonitor
 import menu_bar
+import live_studio
 import mixer_view
 import test_band
 from PySide6.QtCore import Qt, QEvent, Signal, QObject, QSize, QRect, QRectF, QPointF, QSizeF, QSettings, QTimer, QUrl
@@ -1009,6 +1012,7 @@ class AudioProcessingDialog(QDialog):
 class Studio(Window):
     """Adds sound, lyrics, recording and live to the preview."""
     proc = None
+    live_studio = None
     def __init__(self, data, grab=None):
         self.data, self.grab = data, grab
         super().__init__()
@@ -1016,11 +1020,22 @@ class Studio(Window):
         self.setStyleSheet(themed(THEME))
         self.proc, self.latest, self.errors = None, b"", []
         try:                                        # same settings as the old window
-            saved = json.loads((data / "camera_settings.json").read_text(encoding="utf-8"))
+            saved = safe_store.read_json((data / "camera_settings.json"))
         except Exception:
             saved = {}
         self.cfg = dict(cl.DEFAULTS, **saved)
         cl.Channel.sources = self.cfg.setdefault("device_sources", {})
+        # Scenes have their own file, so saving other settings can never wipe them.
+        try:
+            stored = safe_store.read_json(data / "mixer_scenes.json")
+            self.cfg["scenes"], self.cfg["last_scene"] = stored["scenes"], stored.get("last", "")
+        except Exception:                                   # first run: move the old ones over
+            if not self.cfg.get("scenes"):
+                try:
+                    old = safe_store.read_json(data / "camera_settings.json.bak")
+                    self.cfg["scenes"] = old.get("scenes", {})
+                except Exception:
+                    pass
         side = QVBoxLayout()
         row = QHBoxLayout()
         self.layout().removeWidget(self.view)
@@ -1452,8 +1467,7 @@ class Studio(Window):
             # Persist settings using the same camera settings file as the rest
             # of the mixer controls.
             try:
-                (self.data / "camera_settings.json").write_text(
-                    json.dumps(self.cfg, indent=2), encoding="utf-8")
+                safe_store.write_text(self.data / "camera_settings.json", json.dumps(self.cfg, indent=2))
             except Exception as exc:
                 self.errors.append(f"Could not save audio processing settings: {exc}")
         processing_button = QPushButton("EQ / Gate / Compressor")
@@ -1466,6 +1480,11 @@ class Studio(Window):
         self.scene_box = QComboBox()
         self.scene_box.setMinimumContentsLength(14)
         self.scene_box.addItems(list(scenes))
+        self.scene_box.setPlaceholderText("No scene yet")
+        if self.cfg.get("last_scene") in scenes:
+            self.scene_box.setCurrentText(self.cfg["last_scene"])
+        if scenes:
+            self.store_scenes()
         mixer_header_layout.addWidget(self.scene_box)
         self.scene_box.setToolTip("Choosing a scene applies it immediately")
         self.scene_box.activated.connect(lambda i: self.recall_scene(self.scene_box.itemText(i)))
@@ -1558,8 +1577,7 @@ class Studio(Window):
         def set_follow_default_playback(enabled):
             self.cfg["follow_default_playback"] = bool(enabled)
             try:
-                (self.data / "camera_settings.json").write_text(
-                    json.dumps(self.cfg, indent=2), encoding="utf-8")
+                safe_store.write_text(self.data / "camera_settings.json", json.dumps(self.cfg, indent=2))
             except Exception as exc:
                 self.errors.append(f"Could not save playback-follow setting: {exc}")
             if hasattr(self, "audio_device_watcher"):
@@ -1622,8 +1640,15 @@ class Studio(Window):
             self.mixer_window.activateWindow()
         open_mixer.clicked.connect(show_mixer)
         self.open_mixer_button = open_mixer
+        self.live_studio = live_studio.Controller(self)
+        camera_bridge.attach(self)
+        open_studio = QPushButton("🎬  Live Studio")
+        open_studio.setToolTip("Preview and Program, camera switching, picture-in-picture, lower thirds, transitions")
+        open_studio.setStyleSheet("QPushButton{background:#b4232a;color:white;border:0;border-radius:5px;"
+                                  "padding:7px 16px;font-weight:600}QPushButton:hover{background:#d32f2f}")
+        open_studio.clicked.connect(lambda _=False: self.live_studio.open())
         top = QHBoxLayout()
-        for button in (panels, show_screens, open_mixer):
+        for button in (panels, show_screens, open_mixer, open_studio):
             button.setCursor(Qt.PointingHandCursor)
             top.addWidget(button)
         top.addStretch()
@@ -1806,7 +1831,15 @@ class Studio(Window):
         self.host.resizeDocks([sources, controls, mixer], [300, 320, 700], Qt.Horizontal)
         self.host.resizeDocks([mixer], [360], Qt.Vertical)
 
+    def _schedule_camera_retry(self):
+        if not (self.live_studio and self.live_studio.on):      # the studio looks after its own cameras
+            super()._schedule_camera_retry()
+
     def set_camera(self, index):
+        if self.live_studio and self.live_studio.on:            # opening it here would take it from the studio
+            self.camera_retry_timer.stop()
+            self.live_studio.sync_cameras()
+            return
         super().set_camera(index)
         mode = getattr(self, "cfg", {}).get("qt_mode")
         if self.camera and mode:
@@ -1918,7 +1951,7 @@ class Studio(Window):
                     self.cfg[key] = self.pickers[kind].currentText()
             for kind, (fader, mute, _boost) in self.faders.items():
                 self.cfg[kind + "db"], self.cfg[kind + "mute"] = str(fader.value()), "1" if mute.isChecked() else ""
-            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg), encoding="utf-8")
+            safe_store.write_text(self.data / "camera_settings.json", json.dumps(self.cfg))
         except OSError as e:
             self.status.setText(f"Could not save settings: {e}")
 
@@ -1970,6 +2003,8 @@ class Studio(Window):
         if self.proc:
             return
         super().set_aspect(name)
+        if self.live_studio:
+            self.live_studio.aspect_changed()
         if hasattr(self, "caption"):
             self.show_line(self.lines.currentRow())
 
@@ -2257,7 +2292,7 @@ class Studio(Window):
         self.sound_retry = 0
         self.reconnect_sound()                                  # opens the picked device now
         try:
-            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            safe_store.write_text(self.data / "camera_settings.json", json.dumps(self.cfg, indent=2))
             self.status.setText(f"{device} now uses the device you picked. Check its meter.")
         except OSError as exc:
             self.mixer_status.setText(f"Choice not saved: {exc}")
@@ -2409,7 +2444,7 @@ class Studio(Window):
                 self.apply_preset(key, preset)
                 break
         try:
-            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            safe_store.write_text(self.data / "camera_settings.json", json.dumps(self.cfg, indent=2))
         except OSError as exc:
             self.mixer_status.setText(f"Name not saved: {exc}")
 
@@ -2497,7 +2532,7 @@ class Studio(Window):
             if box.findText(name) < 0:
                 box.addItem(name)
         try:
-            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            safe_store.write_text(self.data / "camera_settings.json", json.dumps(self.cfg, indent=2))
             self.mixer_status.setText(f"Preset saved: {name}")
         except OSError as exc:
             self.mixer_status.setText(f"Preset not saved: {exc}")
@@ -2513,7 +2548,7 @@ class Studio(Window):
                     box.setCurrentIndex(0)
                 box.removeItem(index)
         try:
-            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            safe_store.write_text(self.data / "camera_settings.json", json.dumps(self.cfg, indent=2))
             self.mixer_status.setText(f"Preset deleted: {name}")
         except OSError as exc:
             self.mixer_status.setText(f"Could not delete: {exc}")
@@ -2536,10 +2571,20 @@ class Studio(Window):
             return
         self.cfg["scenes"].pop(name, None)
         self.scene_box.removeItem(self.scene_box.currentIndex())
+        self.store_scenes()
         try:
-            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            safe_store.write_text(self.data / "camera_settings.json", json.dumps(self.cfg, indent=2))
         except OSError as exc:
             self.mixer_status.setText(f"Could not delete: {exc}")
+
+    def store_scenes(self, last=None):
+        if last is not None:
+            self.cfg["last_scene"] = last
+        try:
+            safe_store.write_text(self.data / "mixer_scenes.json", json.dumps(
+                {"scenes": self.cfg.get("scenes", {}), "last": self.cfg.get("last_scene", "")}, indent=2))
+        except OSError as exc:
+            self.mixer_status.setText(f"Scenes not saved: {exc}")
 
     def scene_keys(self):
         keys = {kind: kind for kind in self.faders}
@@ -2562,14 +2607,17 @@ class Studio(Window):
         elif "_beta" in self.cfg.get("scenes", {}).get(str(slot), {}):
             scene["_beta"] = self.cfg["scenes"][str(slot)]["_beta"]   # keep while Beta test is off
         self.cfg.setdefault("scenes", {})[str(slot)] = scene
+        self.store_scenes(str(slot))
         try:
-            (self.data / "camera_settings.json").write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            safe_store.write_text(self.data / "camera_settings.json", json.dumps(self.cfg, indent=2))
             self.mixer_status.setText(f"Saved: {slot}")
         except OSError as exc:
             self.mixer_status.setText(f"{slot} not saved: {exc}")
 
     def recall_scene(self, slot):
         scene = self.cfg.get("scenes", {}).get(str(slot))
+        if scene:
+            self.store_scenes(str(slot))
         if not scene:
             self.mixer_status.setText("Choose a scene, or press New scene.")
             return
@@ -2941,6 +2989,9 @@ class Studio(Window):
             self.audio_device_timer.stop()
         self.stop()
         self.save()
+        if self.live_studio:
+            self.live_studio.save()
+            self.live_studio.shutdown()
         self.store.setValue("docks_v2", self.host.saveState())
         if hasattr(self, "mixer_window"):
             self.store.setValue("mixer_geometry", self.mixer_window.saveGeometry())

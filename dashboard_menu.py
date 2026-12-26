@@ -43,6 +43,7 @@ def install(app, ui):
 
     def file_menu(m):
         m.add_command(label="Settings…", command=app.open_settings)
+        m.add_command(label="Performance (PC specs)…", command=app.open_performance)
         m.add_command(label="Customize dashboard…", command=app.open_customize)
         m.add_separator()
         m.add_command(label="Exit", command=app.quit)
@@ -52,7 +53,6 @@ def install(app, ui):
                            ("Media", "media")):
             m.add_command(label=label, command=lambda k=key: app.navigate_section(k))
         m.add_separator()
-        check(m, "Navigation panel", app.settings.get("show_nav_panel"), app.toggle_nav_panel)
         full = bool(int(root.attributes("-fullscreen")))
         check(m, "Full screen", full, lambda: root.attributes("-fullscreen", not full), accelerator="F11")
         m.add_separator()
@@ -64,6 +64,7 @@ def install(app, ui):
                 m.add_command(label=label, command=lambda mode=mode: app.show(mon, mode))
             m.add_command(label="PowerPoint…", command=lambda: app.show_powerpoint(mon))
             m.add_command(label="Media…", command=lambda: app.show_media(mon))
+            m.add_command(label="Media Library…", command=lambda: app.open_media_library(mon))
             m.add_command(label="Lyrics…", command=lambda: app.open_lyrics_library(mon))
             m.add_command(label="Bible…", command=lambda: ui.scripture.Library(app, mon))
 
@@ -137,6 +138,8 @@ def install(app, ui):
         w = app.active_media()
         idle = grey(not (w and w.player))                          # these do nothing when nothing plays
         play = app.media_play_btn.cget("text").split()[-1]         # without the icon
+        m.add_command(label="Media Library…", command=app.open_media_library)
+        m.add_separator()
         for label, command in ((play, app.media_toggle), ("Restart", app.media_restart),
                                ("Back 10 seconds", lambda: app.media_skip(-10)),
                                ("Forward 10 seconds", lambda: app.media_skip(10)), ("Stop", app.media_stop)):

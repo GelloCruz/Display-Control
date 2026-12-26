@@ -26,7 +26,7 @@ if errorlevel 1 (
 )
 echo.
 echo Installing required packages...
-%PY% -m pip install mss pillow pywin32
+%PY% -m pip install mss pillow pywin32 qrcode
 if errorlevel 1 (
   echo.
   echo Package install FAILED. Read the error above.

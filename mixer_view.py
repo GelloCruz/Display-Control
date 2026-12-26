@@ -3,6 +3,7 @@ shared reverb, inspector, loudness, strip order and colour, and scene fades.
 
 Hidden channels stay live on the stream."""
 import collections, json, math, time
+import safe_store
 from types import SimpleNamespace
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent, QObject, QPropertyAnimation, Qt, QTimer,
@@ -450,6 +451,7 @@ def install(studio, header, strips):
         def move(value):
             delta, last[0] = value - last[0], value
             readout.setText(f"{value:+d} dB")
+            saved("vca")[letter] = value
             for strip, _key, f in members():
                 if saved("groups").get(title(strip)) != letter:
                     continue
@@ -464,7 +466,7 @@ def install(studio, header, strips):
             fader.blockSignals(True)
             fader.setValue(value)
             fader.blockSignals(False)
-            last[0] = fader.value()
+            last[0] = saved("vca")[letter] = fader.value()
             readout.setText(f"{last[0]:+d} dB")
         groups[letter] = (fader, place)
         column.addWidget(readout)
@@ -481,6 +483,11 @@ def install(studio, header, strips):
         strips.insertWidget(strips.count() - 1, panel)
     group_strip("A", "VOCALS", "#7c3aed")
     group_strip("B", "BAND", "#c2680c")
+
+    # The channel faders come back as you left them, so VOCALS and BAND must too.
+    kept = cfg.get("vca") or cfg.get("scenes", {}).get(cfg.get("last_scene"), {}).get("_mix", {}).get("vca", {})
+    for letter, (_f, place) in groups.items():
+        place(kept.get(letter, 0))
 
     def count_members():
         for letter, label in counts.items():
@@ -700,13 +707,14 @@ def install(studio, header, strips):
     recall, running = studio.recall_scene, []
     glide = Glide(window)
 
-    def smooth(fader, start, end, mirrors=()):
+    def smooth(fader, start, end, mirrors=(), put=None):
         """Fades one fader. mirrors are other faders that follow it and should glide too."""
         shown = (fader, *mirrors)
+        put = put or fader.setValue
         for one in shown:
             one.installEventFilter(glide)
             one.setProperty("glide", float(start))
-        fader.setValue(start)
+        put(start)
         animation = QVariantAnimation(window)
         animation.setStartValue(float(start))
         animation.setEndValue(float(end))
@@ -714,7 +722,7 @@ def install(studio, header, strips):
         animation.setEasingCurve(QEasingCurve.InOutSine)
 
         def move(value):
-            fader.setValue(round(value))
+            put(round(value))
             for one in shown:
                 one.setProperty("glide", value)
                 one.update()
@@ -764,7 +772,8 @@ def install(studio, header, strips):
         return bool(beta and beta.switch.isChecked())
 
     def write():
-        (studio.data / "camera_settings.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        safe_store.write_text(studio.data / "camera_settings.json", json.dumps(cfg, indent=2))
+        studio.store_scenes()
 
     def remember(slot):                 # keeps your changes when you leave a scene without pressing Save
         name, had_beta = current
@@ -815,6 +824,7 @@ def install(studio, header, strips):
         running.clear()
         faders = [m[2] for m in members()] + [studio.master_fader]
         before = [f.value() for f in faders]
+        group_before = {letter: f.value() for letter, (f, _) in groups.items()}
         test_before = [f.value() for f in test_faders()]
         inputs = list(getattr(studio, "trims", []))
         input_before = [f.value() for f in inputs]
@@ -827,10 +837,13 @@ def install(studio, header, strips):
                 saved("rigs").setdefault(name, {}).update(json.loads(json.dumps(settings)))
             for dialog in dialogs.values():
                 dialog.close()
-            for letter, (_f, place) in groups.items():
-                place(mix["vca"].get(letter, 0))
             dock.hide()                 # it may show the old values
             refresh()
+        if str(slot) in cfg.get("scenes", {}):      # older scenes have no group levels: 0 dB
+            for letter, (_f, place) in groups.items():
+                place(mix.get("vca", {}).get(letter, 0) if mix else 0)
+            for _strip, _key, f in members():
+                f.setProperty("vca", None)
         stored = cfg.get("scenes", {}).get(str(slot), {}).get("_trims", [])
         for f, m, (level, muted) in zip(inputs, getattr(studio, "trim_mutes", []), stored):
             f.setValue(level)
@@ -838,6 +851,10 @@ def install(studio, header, strips):
         band_moves = apply_band(slot)
         if not fade.value():
             return
+        for letter, (f, place) in groups.items():     # glide with the channels, without moving them again
+            end = f.value()
+            if end != group_before[letter]:
+                smooth(f, group_before[letter], end, put=place)
         for slider, start, mirrors in band_moves:
             if slider.value() != start:
                 smooth(slider, start, slider.value(), mirrors)
@@ -856,6 +873,8 @@ def install(studio, header, strips):
     def reset_without_saving():         # Default must not overwrite the scene you were on
         current[0] = None
         reset()
+        for _f, place in groups.values():
+            place(0)
     studio.reset_mixer = reset_without_saving
 
     rename = getattr(studio, "rename_channel", None)

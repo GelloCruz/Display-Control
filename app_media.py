@@ -16,7 +16,13 @@ class MediaPages:
                               ("video", "audio", "image"), "media_folder", "last_media_dir")
         if not path:
             return
-        kind = self.settings.kind_of(path)
+        self.media_queue = None
+        self.play_media(mon, path, self.settings.kind_of(path))
+
+    def play_media(self, mon, path, kind):
+        """Send one file to a screen. True if it is now showing."""
+        import sys
+        import media_library
         # One media item at a time: stop media on any other display first.
         for idx, w in list(self.windows.items()):
             if w.mode == "media" and idx != mon.idx:
@@ -24,20 +30,43 @@ class MediaPages:
         self.show(mon, "media", (path, kind))
         w = self.windows.get(mon.idx)
         if not w or w.mode != "media":
-            return
+            return False
         if w.media_error:
             messagebox.showwarning(
                 "Could not play file",
                 f"{os.path.basename(path)}\n\n{w.media_error}\n\n"
                 "Neither Windows' built-in player nor the FFmpeg player could open this file. "
                 "Check that the file is not damaged, or convert it to .mp4 (H.264).")
-            return
+            return False
         if w.player:
             w.player.set_volume(self.media_vol_var.get(), self.media_mute_var.get())
             if self.settings.get("media_autoplay"):
                 w.player.play()
             else:
                 w.player.seek_start()
+        media_library.get_library(self, sys.modules[type(self).__module__]).mark_used(path)
+        return True
+
+    def open_media_library(self, mon=None):
+        import sys
+        import media_library
+        media_library.open_library(self, sys.modules[type(self).__module__], mon)
+
+    def media_auto_next(self, w):
+        """Playlist auto-play: move on when a video or song ends, or a picture has had its time."""
+        run = getattr(self, "media_queue", None)
+        if not run or not self.media_lib.auto_next:
+            return False
+        if w and w.player:
+            due = w.player.ended() and not self.media_loop_var.get()
+        else:
+            import media_library
+            due = bool(w) and w.arg[1] == "image" and time.time() - run["since"] >= media_library.IMAGE_SECONDS
+        if not due:
+            return False
+        import sys
+        import media_library
+        return media_library.advance(self, sys.modules[type(self).__module__], w)
 
     def active_media(self):
         for w in self.windows.values():
@@ -56,6 +85,8 @@ class MediaPages:
         # widgets to the header, so the old order made most of the Media header
         # appear draggable while actually ignoring the pointer on its text area.
         self.bind_section_drag("media", head)
+        self.btn(head, "☰  Media Library", self.open_media_library, small=True).pack(
+            side="right", padx=8, before=self.media_status)
 
         srow = tk.Frame(box, bg=CARD)
         srow.pack(fill="x", padx=16, pady=(14, 0))
@@ -167,6 +198,8 @@ class MediaPages:
         try:
             w = self.active_media()
             seek, cur, total = self.media_seek, self.media_cur, self.media_total
+            if self.media_auto_next(w):
+                return
             if not w:
                 self.cfg(self.media_status, text="Nothing playing – use the Media button on a display.", fg=MUTED)
                 self.cfg(self.media_play_btn, text="►  Play")

@@ -6,7 +6,7 @@ STYLE = ("QMenuBar{background:#1f2228;color:#e6e7ea;padding:2px}QMenuBar::item{p
          "QMenuBar::item:selected{background:#3864c8}QMenu{background:#272a31;color:#e6e7ea;border:1px solid #40444f}"
          "QMenu::item{padding:5px 24px}QMenu::item:selected{background:#3864c8}QMenu::item:disabled{color:#777c86}")
 # Header buttons that now live in the menus, so the mixer header has room for its status.
-MOVED = ("New scene", "Delete", "Default", "Beta test")
+MOVED = ("Default", "Beta test")
 
 
 def install(studio):
@@ -42,6 +42,8 @@ def install(studio):
         view.addAction("Camera && Live", lambda: (studio.window().show(), studio.window().raise_(),
                                                   studio.window().activateWindow()))
         view.addAction("Audio Mixer", show_mixer)
+        if studio.live_studio:
+            view.addAction("Live Production Studio", lambda: studio.live_studio.open())
         view.addSeparator()
         narrow = buttons.get("Narrow")
         if narrow:

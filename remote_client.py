@@ -36,9 +36,16 @@ def parse_address(text):
 
 
 class Client:
-    def __init__(self, address, key):
+    def __init__(self, address, token=""):
         self.host, self.port = parse_address(address)
-        self.key = key.strip().lower()
+        self.token = token
+        self.offer_pin = False
+
+    def sign_in(self, pin, remember):
+        self.token = ""
+        reply = self.request("/api/login", {"pin": pin.strip(), "remember": remember})
+        self.token = reply["token"]
+        self.offer_pin = reply.get("me", {}).get("offer_pin", False)
 
     def request(self, path, body=None):
         """The decoded JSON reply, or the bytes of a picture."""
@@ -46,7 +53,7 @@ class Client:
         try:
             connection.request("POST" if body else "GET", path,
                                body=json.dumps(body).encode() if body else None,
-                               headers={"X-Key": self.key})
+                               headers={"X-Session": self.token, "User-Agent": "TanghalDeck Windows"})
             reply = connection.getresponse()
             data = reply.read()
             if reply.getheader("Content-Type", "").startswith("image/"):
@@ -57,7 +64,7 @@ class Client:
                               "Tailscale is connected on both PCs.")
         finally:
             connection.close()
-        if reply.status == 404 and path == "/api/state":
+        if reply.status == 404 and path in ("/api/state", "/api/login"):
             raise RemoteError("Update Display Control on the other PC first.", 404)
         if reply.status != 200:
             raise RemoteError(result.get("error", "The other PC refused the request."), reply.status)
@@ -159,18 +166,20 @@ class RemoteWindow:
         box = tk.Frame(self.top, bg=self.c["card"], padx=18, pady=16)
         box.pack(fill="both", expand=True)
         self.label(box, "Connect to another PC", bold=True, size=13).pack(anchor="w")
-        self.label(box, "On the other PC, click Remote access, turn it on, then copy its address and key.",
+        self.label(box, "On the other PC, click Remote access and turn it on. Use its address and your 6-digit PIN.",
                    muted=True, wraplength=380, justify="left").pack(anchor="w", pady=(2, 8))
         saved = self.saved()
         fields = []
-        for name, key, hide in (("Address", "address", ""), ("Access key", "key", "•")):
+        for name, key, hide in (("Address", "address", ""), ("6-digit PIN", "pin", "•")):
             self.label(box, name).pack(anchor="w")
             e = self.entry(box, width=42, show=hide)
             e.insert(0, saved.get(key, ""))
             e.pack(fill="x", pady=(0, 8), ipady=5)
             e.bind("<Return>", lambda ev: self.connect())
             fields.append(e)
-        self.address, self.key = fields
+        self.address, self.pin = fields
+        if saved.get("token"):
+            self.label(box, "Leave the PIN empty to stay signed in.", muted=True).pack(anchor="w")
         self.remember = tk.BooleanVar(value=bool(saved))
         tk.Checkbutton(box, text="Remember on this PC", variable=self.remember, bg=self.c["card"],
                        fg=self.c["fg"], selectcolor=self.c["input"], activebackground=self.c["card"],
@@ -183,12 +192,16 @@ class RemoteWindow:
         self.address.focus_set()
 
     def connect(self):
+        address, pin, saved = self.address.get().strip(), self.pin.get().strip(), self.saved()
+        token = saved.get("token", "") if not pin and saved.get("address") == address else ""
         try:
-            client = Client(self.address.get(), self.key.get())
+            client = Client(address, token)
         except RemoteError as e:
             self.message.config(text=str(e))
             return
-        details = {"address": self.address.get().strip(), "key": client.key}
+        if not pin and not token:
+            self.message.config(text="Enter your 6-digit PIN.")
+            return
         remember = self.remember.get()
         self.connect_btn.config(state="disabled")
         self.message.config(text="Connecting…")
@@ -201,7 +214,8 @@ class RemoteWindow:
                 return
             try:
                 if remember:
-                    self.file.write_text(json.dumps(details), encoding="utf-8")
+                    self.file.write_text(json.dumps({"address": address, "token": client.token}),
+                                         encoding="utf-8")
                 else:
                     self.file.unlink(missing_ok=True)
             except OSError:
@@ -209,7 +223,42 @@ class RemoteWindow:
             self.client = client
             self.build_main()
             self.accept(result)
-        self.background(lambda: (client.request("/api/state"), client.request("/api/library")), done)
+            if client.offer_pin:
+                self.offer_new_pin()
+        def work():
+            if pin:
+                client.sign_in(pin, remember)
+            return client.request("/api/state"), client.request("/api/library")
+        self.background(work, done)
+
+    def sign_out(self):
+        client = self.client
+        if client:
+            self.background(lambda: client.request("/api/logout", {"bye": True}), lambda r, e: None)
+        try:
+            self.file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.build_login()
+
+    def offer_new_pin(self, problem=""):
+        """First sign-in: let the person set their own PIN. Cancel keeps the given one."""
+        client = self.client
+        ask = lambda text: simpledialog.askstring("Your PIN", text, show="•", parent=self.top)
+        pin = ask((problem + "\n\n" if problem else "") +
+                  "Choose your own 6-digit PIN.\nPress Cancel to keep the one you were given.")
+        if pin and ask("Type the new PIN again.") != pin:
+            return self.offer_new_pin("The two PINs do not match.")
+        if not self.alive() or client is not self.client:
+            return
+
+        def done(result, error):
+            if error and pin:
+                self.offer_new_pin(str(error))
+            elif not error:
+                self.status.config(text="Your PIN was changed." if pin else "PIN kept.")
+        client.offer_pin = False
+        self.background(lambda: client.request("/api/pin", {"pin": pin} if pin else {"keep": True}), done)
 
     # ---------- background work ----------
     def background(self, work, done):
@@ -273,7 +322,7 @@ class RemoteWindow:
             def done(result, error):
                 self.refreshing = False
                 if error and getattr(error, "status", 0) == 401:
-                    self.build_login("The access key was changed on the other PC. Paste the new one.")
+                    self.build_login("You were signed out. Enter your PIN again.")
                 elif error:
                     self.status.config(text=str(error), fg=self.c["bad"])
                 else:
@@ -322,7 +371,7 @@ class RemoteWindow:
         head = tk.Frame(self.top, bg=c["bg"])
         head.pack(fill="x", padx=12, pady=(10, 4))
         self.label(head, f"Controlling {self.client.host}", bold=True, size=13).pack(side="left")
-        self.app.btn(head, "Disconnect", self.build_login, small=True).pack(side="right")
+        self.app.btn(head, "Sign out", self.sign_out, small=True).pack(side="right")
         self.status = self.label(self.top, "Connected", muted=True, anchor="w", wraplength=860, justify="left")
         self.status.pack(fill="x", padx=12)
 
