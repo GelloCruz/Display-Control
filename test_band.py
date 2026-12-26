@@ -1,13 +1,16 @@
 """Practice band for trying amps and effects. Plays on the speakers only; it is not part of the live mixer."""
-import math, subprocess, threading
+import json, math, subprocess, threading
+from types import SimpleNamespace
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-                               QLabel, QPushButton, QSlider, QVBoxLayout)
+                               QInputDialog, QLabel, QMessageBox, QPushButton, QSlider, QVBoxLayout)
 
 import camera_live as cl
 import guitar_rig as g
+import mixer_view as mv
+import safe_store
 
 RATE, BLOCK, BEAT = 48000, 960, 22500                       # 128 BPM
 ROOTS = (38, 35, 43, 45)                                    # D, Bm, G, A (MIDI notes)
@@ -72,18 +75,33 @@ class Track:
         self.on, self.volume = True, 0.8
         self.muted, self.levels = False, [-60.0, -60.0]
         self.choose(preset)
+        self.new_dsp()
+
+    def new_dsp(self):
+        """EQ, dynamics, effect and reverb: the same processing as a live channel, with no sound device."""
+        self.dsp, self.settings, self.send = cl.Channel("", False, []), {}, 0
+
+    def set(self, attr, value):
+        self.settings[attr] = float(value)
+        setattr(self.dsp, attr, float(value))
 
     def choose(self, name):
         self.rig.settings.update(g.preset(name) if name in g.PRESETS else g.default_settings())
 
     def render(self, mono):
         data = np.column_stack((mono, mono)).astype("float32")
-        return self.rig.process(np, data) * self.volume
+        dsp = self.dsp
+        data = dsp.process_audio(np, self.rig.process(np, data))
+        data = dsp.apply_reverb(np, dsp.apply_effect(np, data))
+        return dsp.apply_delay(np, data) * self.volume
 
 
 class TestBand(QDialog):
-    def __init__(self, parent=None, console=None, after=None, meter=None, style=""):
+    def __init__(self, parent=None, console=None, after=None, meter=None, style="",
+                 studio=None, dialogs=()):
         super().__init__(parent)
+        self.studio, self.dialog_types = studio, dialogs
+        self.bus = mv.Bus(studio.cfg.get("bus_level", 0.3) if studio else 0.3)
         self.console, self.after, self.meter, self.style_text = console, after, meter, style
         self.strips, self.tone = {}, 0
         self.silent = False                                 # Mute all
@@ -158,6 +176,7 @@ class TestBand(QDialog):
             self.tone -= BLOCK
             return beep
         total = np.zeros((BLOCK, 2), dtype="float32")
+        send = np.zeros((BLOCK, 2), dtype="float32")        # to the shared reverb
         length = len(self.song["Drums"])
         for name, track in self.tracks.items():
             source = mic if name == "Microphone" else self.song[name][self.pos % length:][:BLOCK]
@@ -167,6 +186,8 @@ class TestBand(QDialog):
                 if not track.muted:
                     track.levels = [max(-60.0, 20 * math.log10(float(p) + 1e-9)) for p in np.abs(part).max(axis=0)]
                     total += part
+                    send += part * (track.send / 100)
+        total += self.bus.reverb(np, send)
         if self.backing is not None and len(self.backing):
             part = self.backing[self.pos % len(self.backing):][:BLOCK]
             total[:len(part)] += part * 0.8
@@ -225,6 +246,9 @@ class TestBand(QDialog):
             if name in self.strips:
                 self.strips[name][2].setChecked(False)
             track.muted = False
+            track.new_dsp()
+        for name in list(self.strips):                      # rebuilt with the default controls
+            self.drop_strip(name)
         for dialog in self.dialogs.values():
             dialog.close()
         self.backing, self.pos = None, 0
@@ -259,7 +283,111 @@ class TestBand(QDialog):
         edit.clicked.connect(lambda _=False: self.edit(name))
         column.addWidget(mute)
         column.addWidget(edit)
+        if self.studio:
+            self.add_controls(panel, column, name)
         return panel, meter, mute
+
+    def add_controls(self, panel, column, name):
+        """The controls of a live channel strip, working on this test instrument only."""
+        track = self.tracks[name]
+        panel.eq = mv.Eq(lambda attr: getattr(track.dsp, attr), track.set)
+        panel.inserts = mv.Inserts(lambda: track.rig.settings, lambda: self.edit(name),
+                                   lambda: track.send, lambda v: setattr(track, "send", v), lambda: None)
+        column.insertWidget(1, panel.eq, 0, Qt.AlignHCenter)
+        column.insertWidget(2, panel.inserts)
+
+        def button(text, action, **options):
+            made = QPushButton(text, autoDefault=False, **options)
+            made.clicked.connect(lambda _=False: action())
+            column.addWidget(made)
+            return made
+        button("EQ / Dyn", lambda: self.open_processing(name))
+        low = button("Low cut", lambda: track.set("highpass", low.isChecked()), objectName="lowcut")
+        low.setCheckable(True)
+        low.setChecked(bool(track.dsp.highpass))
+
+        reverb, effect = QComboBox(), QComboBox()
+        for text, amount in (("Reverb: off", 0.0), ("Reverb: light", 0.15),
+                             ("Reverb: medium", 0.3), ("Reverb: heavy", 0.5)):
+            reverb.addItem(text, amount)
+        effect.addItems(list(cl.VOICE_EFFECTS))
+
+        def choose_effect(index):
+            track.set("effect", index)
+            for attr in ("fx_level", "fx_p1", "fx_p2", "fx_low", "fx_high"):
+                track.set(attr, cl.SOUND_DEFAULTS[attr])
+        reverb.currentIndexChanged.connect(lambda _: track.set("reverb", reverb.currentData()))
+        effect.currentIndexChanged.connect(choose_effect)
+        for box in (reverb, effect):
+            box.setMinimumContentsLength(4)
+            box.view().setMinimumWidth(160)
+            column.addWidget(box)
+        button("Knobs…", lambda: self.open_knobs(name, effect))
+
+        presets = QComboBox(objectName="preset")
+        presets.addItems(["Preset…", *self.studio.all_presets()])
+        presets.setMinimumContentsLength(4)
+        presets.view().setMinimumWidth(150)
+
+        def apply_preset(index):
+            if not index:
+                return
+            for attr, value in zip(self.studio.DSP, self.studio.all_presets()[presets.itemText(index)]):
+                track.set(attr, value)
+        presets.activated.connect(apply_preset)
+        column.addWidget(presets)
+        button("＋ Preset", lambda: self.save_preset(name))
+
+        def follow():                                       # shows changes made by presets and dialogs
+            panel.eq.sync()
+            panel.inserts.sync()
+            low.setChecked(bool(track.dsp.highpass))
+            nearest = min(range(reverb.count()), key=lambda i: abs(reverb.itemData(i) - track.dsp.reverb))
+            for box, index in ((reverb, nearest), (effect, int(track.dsp.effect))):
+                box.blockSignals(True)
+                box.setCurrentIndex(index)
+                box.blockSignals(False)
+        panel.follow = follow
+        follow()
+
+    def open_processing(self, name):
+        track = self.tracks[name]
+        track.dsp.label = f"TEST {name}"
+        self.dialog_types[0](self.window_of_mixer(), lambda: {name: track.dsp}, {name: track.settings}).exec()
+
+    def open_knobs(self, name, effect):
+        track = self.tracks[name]
+        holder = SimpleNamespace(audio_processing_settings={name: track.settings})
+        self.knobs = self.dialog_types[1](self.window_of_mixer(), holder, name, track.set, effect)
+        self.knobs.show()
+
+    def window_of_mixer(self):
+        return self.studio.mixer_window
+
+    def save_preset(self, name):
+        studio, dsp = self.studio, self.tracks[name].dsp
+        text, ok = QInputDialog.getText(self.window_of_mixer(), "New preset", "Preset name:")
+        title = text.strip()
+        if not ok or not title or title in studio.PRESETS or title == "Preset…":
+            return
+        presets = studio.cfg.setdefault("presets", {})
+        if title in presets and QMessageBox.question(
+                self.window_of_mixer(), "New preset", f"Replace {title}?") != QMessageBox.Yes:
+            return
+        presets[title] = [getattr(dsp, attr) for attr in studio.DSP]
+        for box in self.window_of_mixer().findChildren(QComboBox, "preset"):
+            if box.findText(title) < 0:
+                box.addItem(title)
+        try:
+            safe_store.write_text(studio.data / "camera_settings.json", json.dumps(studio.cfg, indent=2))
+        except OSError as e:
+            self.status.setText(f"Preset not saved: {e}")
+
+    def drop_strip(self, name):
+        panel = self.strips.pop(name)[0]
+        self.console.removeWidget(panel)
+        panel.setParent(None)
+        panel.deleteLater()
 
     def sync_strips(self):
         """Shows a strip for each ticked instrument while the band plays, and removes the others."""
@@ -271,11 +399,10 @@ class TestBand(QDialog):
                 self.strips[name] = self.make_strip(name)
                 self.console.insertWidget(self.console.indexOf(self.after) + len(self.strips), self.strips[name][0])
             elif not wanted and name in self.strips:
-                panel = self.strips.pop(name)[0]
-                self.console.removeWidget(panel)
-                panel.setParent(None)
-                panel.deleteLater()
-        for name, (_panel, meter, _mute) in self.strips.items():
+                self.drop_strip(name)
+        for name, (panel, meter, _mute) in self.strips.items():
+            if hasattr(panel, "follow"):
+                panel.follow()
             meter.set_levels(self.tracks[name].levels)
 
     def check(self):

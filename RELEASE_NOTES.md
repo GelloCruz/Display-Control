@@ -1,3 +1,14 @@
+# 1.1.31
+
+### Control window
+- Larger display previews, so slides are easier to read.
+
+### Audio Mixer
+- Desktop Audio and Mic/Aux now show their EQ knobs and effects only when a mixer is detected.
+
+### Test Band
+- Each test instrument now has EQ, FX, reverb, effect, knobs and preset controls.
+
 # 1.1.30
 
 ### Video backgrounds and performance

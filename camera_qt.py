@@ -1450,7 +1450,8 @@ class Studio(Window):
         band_button.setToolTip("Try amps and effects with a practice band (speakers only, not on air)")
         def open_band():
             if not getattr(self, "test_band", None):
-                self.test_band = test_band.TestBand(self.mixer_window, console, self.trim_panel, Meter, themed(STRIP_STYLE))
+                self.test_band = test_band.TestBand(self.mixer_window, console, self.trim_panel, Meter, themed(STRIP_STYLE),
+                                                     studio=self, dialogs=(AudioProcessingDialog, Pedals))
                 self.apply_band()           # start with the levels of the scene in use
                 self.paint_mutes()
             self.test_band.show()

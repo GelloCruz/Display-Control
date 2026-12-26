@@ -4196,7 +4196,7 @@ class App:
             self.layout_key = None
         width = max(300, self.displays_width() - 24)
         cols = max(1, min(max(1, len(self.shown_mons())), width // 340))
-        pw = max(180, min(460, width // cols - 44)) // 20 * 20
+        pw = max(180, min(520, width // cols - 44)) // 20 * 20
         size = self.auto_timer_size()
         self.digits.config(height=int((self.timer_size or size) * 1.7))
         if (cols, pw) != self.layout_key:
@@ -4245,6 +4245,8 @@ class App:
         self.order = order + [k for k in SECTIONS if k not in order]
         self.hidden = set(data.get("hidden", []))       # sections, displays and card buttons
         self.preview_h = data.get("preview_h")
+        if self.preview_h and self.preview_h < 220:      # too small to read: back to automatic size
+            self.preview_h = None
         self.timer_size = data.get("timer_size")
         self.media_extra = data.get("media_extra", 0)
         self.card_widths = {int(k): v for k, v in data.get("card_widths", {}).items()}
@@ -4668,7 +4670,7 @@ class App:
         return max((p["ph"] for p in self.panels.values()), default=200)
 
     def set_preview_height(self, height):
-        self.preview_h = max(90, min(700, int(height)))
+        self.preview_h = max(220, min(700, int(height)))
         for idx in self.panels:
             self.fit_preview(idx)
 

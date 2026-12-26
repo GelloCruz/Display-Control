@@ -369,7 +369,31 @@ def install(studio, header, strips):
             return first.startswith(("Reverb:", "Amp:")) or any(child is e[4] for e in studio.extras.values())
         return isinstance(child, QPushButton) and child.text() in ("Knobs…", "＋ Preset", "Rename", "Remove")
 
+    # Desktop Audio and Mic/Aux show their EQ knobs and effects only while a mixer is connected.
+    MIXER_NAMES = ("mackie", "profx", "behringer", "xenyx", "yamaha", "soundcraft", "allen & heath", "presonus",
+                   "focusrite", "scarlett", "mixer", "usb audio")
+
+    def mixer_detected():
+        inputs = [(studio.pickers["mic"].currentText(), "mic")]
+        inputs += [(item["device"], key) for key, item in studio.dynamic_audio_strips.items()]
+        for device, key in inputs:
+            channel = studio.mixer.channels.get(key)
+            if not (channel and channel.alive and channel.count):
+                continue
+            name = device.lower()
+            if channel.count > 2 or name.startswith("asio") or any(word in name for word in MIXER_NAMES):
+                return True
+        return False
+
+    def is_effect(child):
+        if isinstance(child, QComboBox):
+            return (child.objectName() == "preset" or child.itemText(0).startswith("Reverb:")
+                    or any(child is e[4] for e in studio.extras.values()))
+        return isinstance(child, QPushButton) and child.text() in ("EQ / Dyn", "Low cut", "Knobs…", "＋ Preset")
+
     def apply():
+        global_strips = [fader.parentWidget() for fader, *_ in studio.faders.values()]
+        no_mixer = not mixer_detected()
         narrow = bool(cfg.get("mixer_narrow"))
         simple = not cfg.get("mixer_advanced")
         hidden = cfg.get("mixer_hidden", [])
@@ -378,15 +402,18 @@ def install(studio, header, strips):
             for child in [c for kind in (QComboBox, QSpinBox, QPushButton, QLabel) for c in panel.findChildren(kind)]:
                 extra = (child.wordWrap() if isinstance(child, QLabel)
                          else child.objectName() not in KEEP)
-                hide = (narrow and extra) or (simple and is_advanced(child))
+                plain = no_mixer and panel in global_strips
+                hide = (narrow and extra) or (simple and is_advanced(child)) or (plain and is_effect(child))
                 if hide and not child.isHidden():
                     child.setProperty("narrowed", True)
                     child.hide()
                 elif not hide and child.property("narrowed"):
                     child.setProperty("narrowed", False)
                     child.show()
+            plain = no_mixer and panel in global_strips
             if getattr(panel, "inserts", None):
-                panel.inserts.setVisible(not narrow and not simple)
+                panel.inserts.setVisible(not narrow and not simple and not plain)
+                panel.eq.setVisible(not narrow and not plain)
 
     narrow = QPushButton("Narrow")
     narrow.setCheckable(True)
