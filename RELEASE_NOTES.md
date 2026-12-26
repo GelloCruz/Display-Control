@@ -1,3 +1,8 @@
+# 1.1.33
+
+### Audio Mixer
+- New My mixer switch: Auto, On or Off.
+
 # 1.1.32
 
 ### Audio Mixer

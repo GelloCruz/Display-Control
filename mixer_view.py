@@ -374,6 +374,9 @@ def install(studio, header, strips):
                    "focusrite", "scarlett", "mixer", "usb audio")
 
     def mixer_detected():
+        choice = cfg.get("mixer_connected")             # "on" or "off" overrides the automatic check
+        if choice in ("on", "off"):
+            return choice == "on"
         inputs = [(studio.pickers["mic"].currentText(), "mic")]
         inputs += [(item["device"], key) for key, item in studio.dynamic_audio_strips.items()]
         for device, key in inputs:
@@ -959,6 +962,23 @@ def install(studio, header, strips):
         apply()
     advanced.toggled.connect(set_advanced)
     header.insertWidget(2, advanced)
+
+    connected = QComboBox()
+    for text, value in (("My mixer: Auto", "auto"), ("My mixer: On", "on"), ("My mixer: Off", "off")):
+        connected.addItem(text, value)
+    connected.setCurrentIndex(max(0, connected.findData(cfg.get("mixer_connected", "auto"))))
+    connected.setToolTip("Effects and knobs on Desktop Audio and Mic/Aux.\nAuto: shown when a mixer is recognised. "
+                         "On: always shown. Off: always hidden.")
+
+    def set_connected(_index):
+        cfg["mixer_connected"] = connected.currentData()
+        apply()
+        try:
+            safe_store.write_text(studio.data / "camera_settings.json", json.dumps(cfg, indent=2))
+        except OSError as exc:
+            studio.mixer_status.setText(f"Choice not saved: {exc}")
+    connected.currentIndexChanged.connect(set_connected)
+    header.insertWidget(3, connected)
 
     default = QPushButton("Reset all")
     default.setToolTip("Put all levels, pan and processing back to default (asks first)")
